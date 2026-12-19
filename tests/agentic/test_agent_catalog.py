@@ -30,6 +30,8 @@ def verified_profile(**updates):
             "workflow.plan",
             "workflow.checkpoint",
             "workflow.policy",
+            "vision.lightweight_segmenter",
+            "tracking.pixel",
             "voice.capture",
             "voice.transcription",
             "cvat.read_context",
@@ -41,7 +43,7 @@ def verified_profile(**updates):
             "evidence.digest",
             "evidence.publish",
         }),
-        "installed_model_roles": frozenset(),
+        "installed_model_roles": frozenset({ModelRole.SEGMENTER}),
         "installed_backends": frozenset({"pixel_tracker", "lightweight_segmenter"}),
         "available_vram_mb": 0,
         "available_ram_mb": 16_000,
@@ -86,7 +88,8 @@ def test_local_no_vlm_profile_keeps_deterministic_vision_agents_available():
     assert segmenter.availability == AgentAvailability.READY
     assert tracker.availability == AgentAvailability.READY
     assert geometry.availability == AgentAvailability.READY
-    assert verifier.availability == AgentAvailability.READY
+    assert verifier.availability == AgentAvailability.DEGRADED
+    assert verifier.allowed_tools
     assert grounding.availability == AgentAvailability.DEGRADED
     assert "vision.vlm_grounding" in " ".join(grounding.degraded_reasons)
     assert "vision_segmenter" not in {tool for tool in grounding.allowed_tools}
