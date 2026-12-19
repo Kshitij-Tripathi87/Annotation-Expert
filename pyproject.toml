@@ -13,6 +13,7 @@ dependencies = ["numpy", "scipy", "pillow", "sqlalchemy>=2.0", "pyyaml", "fastap
 cvat = ["cvat-sdk"]
 dev = ["pytest"]
 agent = ["PySide6", "pynput", "mss", "faster-whisper", "sounddevice"]
+voice = ["sarvamai>=0.1.50,<0.2"]
 
 [project.scripts]
 harness = "cvat_harness.cli:main"
