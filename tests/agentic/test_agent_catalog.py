@@ -184,3 +184,10 @@ def test_model_roles_are_declared_as_optional_or_required_not_implicit():
     assert ModelRole.SPEECH_ASR in definition.optional_model_roles
     assert ModelRole.SPEECH_TTS in definition.optional_model_roles
     assert not definition.required_model_roles
+
+
+def test_signed_catalogue_asset_matches_installed_agent_definitions():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    AgentCatalog().verify_bundle_catalog(root / "bundles" / "agent-catalogue.v1.json")
