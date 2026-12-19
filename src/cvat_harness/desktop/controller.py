@@ -148,6 +148,8 @@ class HostedHudController(QObject):
         text: str,
         *,
         input_source: str = "typed",
+        voice_language_code: str | None = None,
+        voice_language_probability: float | None = None,
         frame_start: int | None = None,
         frame_end: int | None = None,
         chunk_frames: int = 300,
@@ -165,6 +167,8 @@ class HostedHudController(QObject):
             frame_end=f_end,
             command_text=text,
             input_source=input_source,  # type: ignore[arg-type]
+            voice_language_code=voice_language_code,
+            voice_language_probability=voice_language_probability,
             selection=self.ctx.selection,
             chunk_frames=chunk_frames,
             idempotency_key=f"hud-{uuid.uuid4().hex}",
@@ -440,7 +444,12 @@ class HostedHudController(QObject):
         # Voice-originated commands always enter the server's transcript-review
         # state; no plan or tool call runs before the user confirms the text.
         try:
-            self.submit_command(transcript.strip(), input_source="voice_confirmed")
+            self.submit_command(
+                transcript.strip(),
+                input_source="voice_confirmed",
+                voice_language_code=self._last_voice_language,
+                voice_language_probability=self._last_voice_language_probability,
+            )
         except (ApiClientError, ValueError) as exc:
             self.hud.set_status(f"Voice command could not be attached to the active CVAT job: {exc}")
             return
