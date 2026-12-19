@@ -62,6 +62,7 @@ def test_multilingual_planner_extracts_frame_range_without_english_translation(t
     planner = FakePlannerGateway({
         "action": "annotate_range",
         "summary": "இந்த வாகனத்தை 10 முதல் 50 வரை annotate செய்கிறேன்.",
+        "scope_kind": "frame_range",
         "frame_start": 10,
         "frame_end": 50,
     })
@@ -75,6 +76,7 @@ def test_multilingual_planner_extracts_frame_range_without_english_translation(t
 
     assert plan.frame_start == 10
     assert plan.frame_end == 50
+    assert plan.scope_kind == "frame_range"
     assert plan.summary.startswith("இந்த வாகனத்தை")
     assert plan.provenance == "real_remote"
     assert "Authorized job range: (0, 120)" in planner.last_messages[1]["content"]
@@ -84,6 +86,7 @@ def test_multilingual_planner_cannot_expand_outside_authorized_job(tmp_path):
     planner = FakePlannerGateway({
         "action": "annotate_range",
         "summary": "Out of range",
+        "scope_kind": "frame_range",
         "frame_start": 10,
         "frame_end": 500,
     })
