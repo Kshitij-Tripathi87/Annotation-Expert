@@ -76,10 +76,6 @@ def process_run_streaming(
     label_names = list(classes)
     if not label_names and hasattr(adapter, "get_label_names"):
         label_names = list(adapter.get_label_names(task_id))
-    if not label_names:
-        raise ValueError(
-            "No CVAT project labels are available for this run; segmentation must not guess labels"
-        )
 
     # Load last completed chunk's checkpoint so restarts preserve track IDs seamlessly.
     with db.Session() as s:
