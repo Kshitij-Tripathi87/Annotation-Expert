@@ -696,6 +696,7 @@ class Orchestrator:
                                 "frame": p.frame,
                                 "label": p.label,
                                 "box": p.geometry_json,
+                                "geometry_json": p.geometry_json,
                                 "score": p.score,
                                 "track_id": p.track_id,
                                 "decision": p.review_state,
