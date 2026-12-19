@@ -8,8 +8,10 @@ import numpy as np
 class VoiceInput:
     def __init__(self, model_size: str = "small", device: str = "auto", language: str | None = "en",
                  sample_rate: int = 16000):
-        from faster_whisper import WhisperModel
-        self.model = WhisperModel(model_size, device=device)
+        from importlib import import_module
+
+        whisper = import_module("faster_whisper")
+        self.model = whisper.WhisperModel(model_size, device=device)
         self.language, self.sr = language, sample_rate
 
     def record(self, max_seconds: float = 10.0, silence_seconds: float = 1.0, threshold: float = 0.01) -> np.ndarray:
