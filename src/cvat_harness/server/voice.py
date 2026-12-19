@@ -9,6 +9,7 @@ import base64
 import binascii
 import hashlib
 import io
+import json
 import time
 import wave
 from dataclasses import dataclass
@@ -37,7 +38,7 @@ class VoiceTranscript:
 
 
 class VoiceGateway:
-    """Routes ASR through an organization-authorized, versioned model registration."""
+    """Routes speech input/output through organization-authorized model registrations."""
 
     MAX_AUDIO_BYTES = 2_000_000
     MAX_AUDIO_SECONDS = 12.0
@@ -120,7 +121,11 @@ class VoiceGateway:
                     response = client.post(
                         artifact.endpoint_url.rstrip("/") + "/speech-to-text",
                         headers={"api-subscription-key": api_key},
-                        data={"model": "saaras:v4", "mode": mode},
+                        data={
+                            "model": "saaras:v4",
+                            "mode": mode,
+                            "keyterms": json.dumps(clean_terms, ensure_ascii=False),
+                        },
                         files={"file": ("command.wav", audio, content_type)},
                     )
                     if response.status_code >= 400:
