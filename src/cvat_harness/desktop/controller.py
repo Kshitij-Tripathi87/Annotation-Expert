@@ -184,8 +184,17 @@ class HostedHudController(QObject):
     def confirm_transcript(self, corrected_text: str) -> dict[str, Any]:
         if not self.active_run_id:
             raise ValueError("No active run awaiting transcript confirmation")
-        self.client.confirm_transcript(self.active_run_id, corrected_text)
-        run = self.client.confirm_plan(self.active_run_id)
+        try:
+            confirmed = self.client.confirm_transcript(self.active_run_id, corrected_text)
+            if confirmed.get("status") != RunState.USER_CONFIRMATION.value:
+                self.hud.set_status("Transcript saved, but the plan still needs clarification.")
+                self._render_run_state(confirmed)
+                return confirmed
+            run = self.client.confirm_plan(self.active_run_id)
+        except ApiClientError as exc:
+            # Keep transcript review visible so the annotator can correct or narrow the request.
+            self.hud.set_status(f"Could not safely plan this voice request (HTTP {exc.status_code}): {exc}")
+            raise
         self.active_run = run
         self._render_run_state(run)
         language = self._last_voice_language
@@ -430,7 +439,11 @@ class HostedHudController(QObject):
             return
         # Voice-originated commands always enter the server's transcript-review
         # state; no plan or tool call runs before the user confirms the text.
-        self.submit_command(transcript.strip(), input_source="voice_confirmed")
+        try:
+            self.submit_command(transcript.strip(), input_source="voice_confirmed")
+        except (ApiClientError, ValueError) as exc:
+            self.hud.set_status(f"Voice command could not be attached to the active CVAT job: {exc}")
+            return
         language = self._last_voice_language
         probability = self._last_voice_language_probability
         if language:
