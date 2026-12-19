@@ -109,3 +109,58 @@ def test_deterministic_fallback_refuses_unconfigured_multilingual_intent(tmp_pat
             req=make_request("இந்த வாகனத்தை track செய்"),
             trace_id="trace-3",
         )
+
+
+def test_ambiguous_scope_is_rejected_without_inventing_frame_bounds(tmp_path):
+    planner = FakePlannerGateway({
+        "action": "annotate_range",
+        "summary": "The target or frame scope is unclear.",
+        "scope_kind": "ambiguous",
+        "frame_start": None,
+        "frame_end": None,
+    })
+    orchestrator = make_orchestrator(tmp_path, planner)
+
+    with pytest.raises(ValueError, match="ambiguous"):
+        orchestrator.build_plan(
+            organization_id="org-1",
+            req=make_request("annotate the object around there"),
+            trace_id="trace-4",
+        )
+
+
+def test_entire_job_scope_must_equal_authorized_job_bounds(tmp_path):
+    planner = FakePlannerGateway({
+        "action": "annotate_range",
+        "summary": "Annotate the whole authorized job.",
+        "scope_kind": "entire_job",
+        "frame_start": 0,
+        "frame_end": 120,
+    })
+    orchestrator = make_orchestrator(tmp_path, planner)
+
+    plan = orchestrator.build_plan(
+        organization_id="org-1",
+        req=make_request("annotate all frames in this job"),
+        trace_id="trace-5",
+    )
+    assert plan.scope_kind == "entire_job"
+    assert (plan.frame_start, plan.frame_end) == (0, 120)
+
+
+def test_tracking_request_requires_an_explicit_selected_region(tmp_path):
+    planner = FakePlannerGateway({
+        "action": "track_selected_part",
+        "summary": "Track the selected object.",
+        "scope_kind": "current_context",
+        "frame_start": None,
+        "frame_end": None,
+    })
+    orchestrator = make_orchestrator(tmp_path, planner)
+
+    with pytest.raises(ValueError, match="explicit selected region"):
+        orchestrator.build_plan(
+            organization_id="org-1",
+            req=make_request("track the object"),
+            trace_id="trace-6",
+        )
