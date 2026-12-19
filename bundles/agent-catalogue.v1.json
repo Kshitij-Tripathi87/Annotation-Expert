@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "catalog_version": "1.0.0",
+  "agent_ids": [
+    "annotation_verifier",
+    "cvat_context",
+    "geometry_composer",
+    "mission_orchestrator",
+    "project_memory",
+    "review_evidence",
+    "scene_grounding",
+    "video_tracker",
+    "vision_segmenter",
+    "voice_intent"
+  ]
+}
