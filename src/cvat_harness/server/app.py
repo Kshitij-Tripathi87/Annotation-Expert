@@ -7,8 +7,9 @@ import time
 import uuid
 from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -26,6 +27,7 @@ from .run_service import HostedService
 from .tenancy import TenantAccessError, enforce_project_scope, enforce_role
 from .tool_dispatcher import ToolExecutionContext
 from .writeback import WriteConflictError
+from .voice import VoiceGateway, VoiceGatewayError
 
 
 class AgentRunRequest(BaseModel):
@@ -39,6 +41,7 @@ class AgentRunRequest(BaseModel):
 def create_hosted_app(service: HostedService) -> FastAPI:
     api = FastAPI(title="Project Vision Harness API", version="0.2.0")
     api.state.service = service
+    voice_gateway = VoiceGateway(service.model_registry, service.secrets)
 
     def require_principal(authorization: str = Header(default="")) -> Principal:
         try:
@@ -141,6 +144,75 @@ def create_hosted_app(service: HostedService) -> FastAPI:
             frame=req.frame,
         )
         return service.agent_loop.run(req.goal, ctx, principal).model_dump()
+
+    @api.get("/v1/voice/status")
+    def voice_status(principal: CurrentUser):
+        try:
+            enforce_role(principal, Role.ANNOTATOR)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        artifact = service.model_registry.resolve_role(__import__(
+            "cvat_harness.server.contracts", fromlist=["ModelRole"]
+        ).ModelRole.SPEECH_ASR, principal.organization_id)
+        return {
+            "available": bool(artifact and artifact.status == "approved"),
+            "provider": "sarvam" if artifact else None,
+            "model_id": artifact.model_id if artifact else None,
+            "model_version": artifact.version if artifact else None,
+        }
+
+    @api.post("/v1/voice/transcribe")
+    async def transcribe_voice(
+        request: Request,
+        principal: CurrentUser,
+        mode: str = Query(default="codemix"),
+        keyterms: list[str] = Query(default=[]),
+    ):
+        """Transcribe a short WAV command; request bytes are never written to storage."""
+        try:
+            enforce_role(principal, Role.ANNOTATOR)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        declared = request.headers.get("content-length")
+        if declared:
+            try:
+                if int(declared) > VoiceGateway.MAX_AUDIO_BYTES:
+                    raise HTTPException(status_code=413, detail="Voice payload exceeds the 2 MB limit")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid content length") from None
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+        if content_type not in {"audio/wav", "audio/x-wav", "audio/wave"}:
+            raise HTTPException(status_code=415, detail="Only mono WAV audio is accepted")
+        chunks: list[bytes] = []
+        total = 0
+        async for part in request.stream():
+            total += len(part)
+            if total > VoiceGateway.MAX_AUDIO_BYTES:
+                raise HTTPException(status_code=413, detail="Voice payload exceeds the 2 MB limit")
+            chunks.append(part)
+        payload = b"".join(chunks)
+        try:
+            result = await run_in_threadpool(
+                voice_gateway.transcribe,
+                principal.organization_id,
+                payload,
+                content_type=content_type,
+                mode=mode,
+                keyterms=keyterms,
+            )
+        except VoiceGatewayError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="Hosted voice service is unavailable") from None
+        return {
+            "transcript": result.transcript,
+            "language_code": result.language_code,
+            "language_probability": result.language_probability,
+            "provider": result.provider,
+            "model_id": result.model_id,
+            "model_version": result.model_version,
+            "latency_ms": result.latency_ms,
+        }
 
     @api.get("/v1/models")
     def list_models(principal: CurrentUser):
