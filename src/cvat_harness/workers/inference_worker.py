@@ -1,10 +1,11 @@
-"""Leased inference worker with CVAT routing and lease heartbeat fencing."""
+"""Leased inference worker with CVAT routing, policy admission and lease heartbeats."""
 from __future__ import annotations
 
 import threading
 from collections.abc import Callable
 from typing import Any
 
+from ..server.contracts import RunState
 from ..server.db import HostedRun, SaaSDatabase
 from ..server.events import EventLog
 from ..server.orchestrator import INFERENCE_QUEUE
@@ -13,6 +14,7 @@ from .frame_worker import ProposeFn, WorkerLeaseLost, process_run_streaming
 
 
 AdapterResolver = Callable[[str, str], Any]
+RunGuard = Callable[[HostedRun], None]
 
 
 class InferenceWorker:
@@ -25,6 +27,7 @@ class InferenceWorker:
         propose_fn: ProposeFn,
         *,
         adapter_resolver: AdapterResolver | None = None,
+        run_guard: RunGuard | None = None,
     ):
         if (adapter is None) == (adapter_resolver is None):
             raise ValueError("provide exactly one of adapter or adapter_resolver")
@@ -34,20 +37,40 @@ class InferenceWorker:
         self.adapter = adapter
         self.adapter_resolver = adapter_resolver
         self.propose_fn = propose_fn
+        self.run_guard = run_guard
 
-    def _adapter_for_run(self, run_id: str) -> Any:
-        if self.adapter_resolver is None:
-            return self.adapter
+    def _load_run(self, run_id: str) -> HostedRun:
         with self.db.Session() as session:
             run = session.get(HostedRun, run_id)
             if run is None:
                 raise LookupError(f"run {run_id!r} does not exist")
-            organization_id = run.organization_id
-            project_id = run.project_id
-        adapter = self.adapter_resolver(organization_id, project_id)
+            session.expunge(run)
+            return run
+
+    def _adapter_for_run(self, run: HostedRun) -> Any:
+        if self.adapter_resolver is None:
+            return self.adapter
+        adapter = self.adapter_resolver(run.organization_id, run.project_id)
         if adapter is None:
             raise RuntimeError("CVAT adapter resolver returned no adapter for authorized run scope")
         return adapter
+
+    def _fail_policy_run(self, run: HostedRun, reason: str) -> None:
+        safe_reason = reason[:800]
+        with self.db.Session.begin() as session:
+            current = session.get(HostedRun, run.id)
+            if current is None:
+                raise LookupError(f"run {run.id!r} disappeared during policy rejection")
+            current.status = RunState.FAILED.value
+            current.error = "Worker policy rejected run: " + safe_reason
+        self.events.append(
+            organization_id=run.organization_id,
+            run_id=run.id,
+            event_type="run_failed",
+            state=RunState.FAILED,
+            trace_id=run.trace_id,
+            payload={"reason": "worker_policy_rejected", "detail": safe_reason},
+        )
 
     def process_one(
         self,
@@ -55,14 +78,29 @@ class InferenceWorker:
         lease_seconds: float = 120.0,
         crash_after_chunk: int | None = None,
     ) -> bool:
-        """Lease one run, heartbeat while processing and stop at safe boundaries on lease loss."""
+        """Lease one run, apply signed policy, heartbeat and stop safely if ownership is lost."""
         message = self.queue.lease(INFERENCE_QUEUE, lease_seconds=lease_seconds)
         if message is None:
             return False
         run_id = str(message.payload["run_id"])
+
+        try:
+            run = self._load_run(run_id)
+            if self.run_guard is not None:
+                try:
+                    self.run_guard(run)
+                except Exception as exc:
+                    self._fail_policy_run(run, f"{type(exc).__name__}: {exc}")
+                    self.queue.ack(message.message_id, message.lease_token)
+                    return True
+            adapter = self._adapter_for_run(run)
+        except Exception:
+            self.queue.nack(message.message_id, message.lease_token, requeue=True)
+            raise
+
         heartbeat_stop = threading.Event()
         lease_lost = threading.Event()
-        heartbeat_interval = max(0.5, min(float(lease_seconds) / 3.0, 20.0))
+        heartbeat_interval = max(0.05, min(float(lease_seconds) / 3.0, 20.0))
 
         def heartbeat() -> None:
             while not heartbeat_stop.wait(heartbeat_interval):
@@ -85,7 +123,6 @@ class InferenceWorker:
         )
         heartbeat_thread.start()
         try:
-            adapter = self._adapter_for_run(run_id)
             process_run_streaming(
                 self.db,
                 self.events,
@@ -100,8 +137,6 @@ class InferenceWorker:
             if not self.queue.ack(message.message_id, message.lease_token):
                 raise WorkerLeaseLost("Queue rejected acknowledgement because lease ownership changed")
         except Exception:
-            # Once lease ownership is lost, the broker has either reclaimed or reassigned
-            # the message. Never nack or ack with a stale token.
             if not lease_lost.is_set():
                 self.queue.nack(message.message_id, message.lease_token, requeue=True)
             raise
