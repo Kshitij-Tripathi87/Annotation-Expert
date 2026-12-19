@@ -183,7 +183,7 @@ class Orchestrator:
         # Do not pretend that keyword matching understands a mixed-language instruction.
         command = req.command_text.casefold()
         if any(ord(char) > 127 for char in command) or re.search(
-            r"\\b(karo|karna|kar|sab|sabhi|poore|wala|wali|ko|se|tak|mein)\\b",
+            r"\b(karo|karna|kar|sab|sabhi|poore|wala|wali|ko|se|tak|mein)\b",
             command,
         ):
             raise ValueError(
@@ -191,7 +191,7 @@ class Orchestrator:
                 "configure PVH_PLANNER_* or use a supported English command."
             )
         if not re.search(
-            r"\\b(annotat\\w*|label\\w*|detect\\w*|find|mark\\w*|segment\\w*|track\\w*|outline\\w*|follow)\\b",
+            r"\b(annotat\w*|label\w*|detect\w*|find|mark\w*|segment\w*|track\w*|outline\w*|follow)\b",
             command,
         ):
             raise ValueError(
@@ -199,12 +199,12 @@ class Orchestrator:
             )
         chosen_start, chosen_end = req.frame_start, req.frame_end
         explicit_range = re.search(
-            r"\\bframes?\\s*(\\d+)\\s*(?:to|through|until|-)\\s*(\\d+)\\b",
+            r"\bframes?\s*(\d+)\s*(?:to|through|until|-)\s*(\d+)\b",
             command,
         )
         if explicit_range:
             chosen_start, chosen_end = int(explicit_range.group(1)), int(explicit_range.group(2))
-        elif re.search(r"\\b(all|every|whole|entire)\\b.*\\b(frames?|video|task|sequence)\\b", command):
+        elif re.search(r"\b(all|every|whole|entire)\b.*\b(frames?|video|task|sequence)\b", command):
             if job_bounds is None:
                 raise ValueError("Cannot expand to all frames because the authorized CVAT job range is unavailable")
             chosen_start, chosen_end = job_bounds
