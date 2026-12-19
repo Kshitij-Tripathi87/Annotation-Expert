@@ -213,9 +213,6 @@ class Orchestrator:
     ) -> dict[str, Any]:
         enforce_project_scope(principal, principal.organization_id, req.project_id)
         enforce_role(principal, Role.ANNOTATOR)
-        frame_count = req.frame_end - req.frame_start + 1
-        self._policy_check(principal.organization_id, req.project_id, frame_count)
-
         # Idempotency check before creating a second run.
         with self.db.Session() as s:
             existing = s.scalar(
@@ -247,6 +244,9 @@ class Orchestrator:
             )
         else:
             plan = self.build_plan(organization_id=principal.organization_id, req=req, trace_id=trace_id)
+        if not needs_transcript_review:
+            frame_count = plan.frame_end - plan.frame_start + 1
+            self._policy_check(principal.organization_id, req.project_id, frame_count)
         initial_state = (
             RunState.QUEUED
             if (auto_confirm and not needs_transcript_review)
@@ -258,7 +258,7 @@ class Orchestrator:
                 "project": req.project_id,
                 "task": req.task_id,
                 "job": req.job_id,
-                "frames": [req.frame_start, req.frame_end],
+                "frames": [plan.frame_start, plan.frame_end],
                 "selection": req.selection.model_dump() if req.selection else None,
             }
         )
@@ -270,15 +270,15 @@ class Orchestrator:
                 owner_user_id=principal.user_id,
                 task_id=req.task_id,
                 job_id=req.job_id,
-                frame_start=req.frame_start,
-                frame_end=req.frame_end,
+                frame_start=plan.frame_start,
+                frame_end=plan.frame_end,
                 chunk_frames=req.chunk_frames,
                 command_text=req.command_text,
                 input_source=req.input_source,
                 transcript_confirmed=(not needs_transcript_review),
                 selection_json=req.selection.model_dump() if req.selection else None,
                 plan_json=plan.model_dump(),
-                classes_json=req.classes,
+                classes_json=plan.classes,
                 context_source=req.context_source.value,
                 source_digest=source_digest,
                 status=initial_state.value,
