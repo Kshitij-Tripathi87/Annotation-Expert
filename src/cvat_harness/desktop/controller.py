@@ -190,6 +190,7 @@ class HostedHudController(QObject):
         if (
             language
             and summary
+            and (run.get("plan") or {}).get("provenance") == "real_remote"
             and language in self._speech_output_languages
             and self.voice is not None
         ):
@@ -429,6 +430,8 @@ class HostedHudController(QObject):
 
     def _on_voice_error(self, message: str) -> None:
         self.hud.set_status(f"Voice input failed: {message}")
+        if hasattr(self.hud, "btn_mic"):
+            self.hud.btn_mic.setText("Hold to speak")
 
     def _on_voice_output_error(self, message: str) -> None:
         # Spoken feedback is optional; never block or roll back the verified task plan.
