@@ -25,6 +25,7 @@ class HostedHudController(QObject):
     """Drives ``Hud`` and click-through ``Overlay`` strictly from hosted server state."""
 
     state_changed = Signal(str)\n    voice_ready = Signal(str)\n    voice_error = Signal(str)
+    voice_output_error = Signal(str)
 
     def __init__(self, client: HostedApiClient, hud: Any, overlay: Any, voice: Any = None):
         super().__init__()
@@ -40,6 +41,7 @@ class HostedHudController(QObject):
         self._last_seq = 0
         self._last_voice_language = None
         self._last_voice_language_probability = None
+        self._speech_output_languages = set()
 
         # Wire every HUD signal to real hosted backend operations.
         hud.submitted.connect(lambda text: self.submit_command(text, input_source="typed"))
@@ -47,7 +49,8 @@ class HostedHudController(QObject):
         hud.chunk_answered.connect(self._on_chunk_decision)
         hud.stop_clicked.connect(self.stop_run)
         hud.undo_clicked.connect(self.undo_run)
-        hud.mic_pressed.connect(self._start_ptt)\n        hud.mic_released.connect(self._stop_ptt)\n        self.voice_ready.connect(self._on_voice_ready)\n        self.voice_error.connect(self._on_voice_error)\n        self._ptt_active = False
+        hud.mic_pressed.connect(self._start_ptt)\n        hud.mic_released.connect(self._stop_ptt)\n        self.voice_ready.connect(self._on_voice_ready)\n        self.voice_error.connect(self._on_voice_error)
+        self.voice_output_error.connect(self._on_voice_output_error)\n        self._ptt_active = False
         if voice is None and hasattr(hud, "btn_mic"):
             hud.btn_mic.setEnabled(False)
             hud.btn_mic.setToolTip("Voice not configured on this workstation")
@@ -74,16 +77,18 @@ class HostedHudController(QObject):
                 )
             self.hud.context.setText(f"{identity['organization_id']} · {self.ctx.format_line()}")
             voice_status = {"available": False}
-            if self.voice is not None and not getattr(self.voice, "has_local_model", False):
+            if self.voice is not None:
                 try:
                     voice_status = self.client.voice_status()
                 except Exception:
                     voice_status = {"available": False}
-                self.hud.btn_mic.setEnabled(bool(voice_status.get("available")))
-                if voice_status.get("available"):
-                    self.hud.btn_mic.setToolTip("Hosted multilingual speech is ready.")
-                else:
-                    self.hud.btn_mic.setToolTip("Hosted speech is not configured. Set SARVAM_API_KEY on the API service.")
+                self._speech_output_languages = set(voice_status.get("speech_output_languages", []))
+                if not getattr(self.voice, "has_local_model", False):
+                    self.hud.btn_mic.setEnabled(bool(voice_status.get("available")))
+                    if voice_status.get("available"):
+                        self.hud.btn_mic.setToolTip("Hosted multilingual speech is ready.")
+                    else:
+                        self.hud.btn_mic.setToolTip("Hosted speech is not configured. Set SARVAM_API_KEY on the API service.")
             self.hud.set_status("Ready. Select an object and describe the task.")
             return {"identity": identity, "jobs": jobs, "projects": jobs_resp.get("projects", []), "voice": voice_status}
         except ApiClientError as exc:
@@ -174,6 +179,30 @@ class HostedHudController(QObject):
         run = self.client.confirm_plan(self.active_run_id)
         self.active_run = run
         self._render_run_state(run)
+        language = self._last_voice_language
+        summary = str((run.get("plan") or {}).get("summary") or "").strip()
+        if (
+            language
+            and summary
+            and language in self._speech_output_languages
+            and self.voice is not None
+        ):
+            import threading
+
+            def speak_summary():
+                try:
+                    audio = self.client.synthesize_voice(summary[:600], language_code=language)
+                    self.voice.play_wav(audio)
+                except Exception as exc:
+                    self.voice_output_error.emit(str(exc))
+
+            threading.Thread(
+                target=speak_summary,
+                name="pvh-voice-response",
+                daemon=True,
+            ).start()
+        self._last_voice_language = None
+        self._last_voice_language_probability = None
         return run
 
     def sync_run(self) -> dict[str, Any]:
@@ -394,5 +423,9 @@ class HostedHudController(QObject):
 
     def _on_voice_error(self, message: str) -> None:
         self.hud.set_status(f"Voice input failed: {message}")
+
+    def _on_voice_output_error(self, message: str) -> None:
+        # Spoken feedback is optional; never block or roll back the verified task plan.
+        self.hud.set_status("Task plan is ready. Spoken response unavailable: " + message)
         if hasattr(self.hud, "btn_mic"):
             self.hud.btn_mic.setText("Hold to speak")
