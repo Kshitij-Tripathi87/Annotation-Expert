@@ -94,7 +94,7 @@ class VoiceInput:
             stream.stop()
         finally:
             stream.close()
-        if time.monotonic() - started_at > self.max_seconds:
+        if time.monotonic() - started_at > self.max_seconds + 0.25:
             raise ValueError(f"Recording exceeded the {self.max_seconds:g}s limit")
         return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
