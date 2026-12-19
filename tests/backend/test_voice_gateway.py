@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import sys
 import types
@@ -8,7 +9,7 @@ import pytest
 
 from cvat_harness.server.model_registry import ModelRegistry
 from cvat_harness.server.secrets import EnvSecretProvider
-from cvat_harness.server.voice import VoiceGateway, VoiceGatewayError, sarvam_saaras_artifact
+from cvat_harness.server.voice import VoiceGateway, VoiceGatewayError, sarvam_bulbul_artifact, sarvam_saaras_artifact
 
 
 def install_fake_sarvam(monkeypatch, transcript="இந்த பொருளை track செய்"):
@@ -69,3 +70,49 @@ def test_saaras_gateway_rejects_oversized_audio_before_provider_call():
     gateway = VoiceGateway(ModelRegistry(), EnvSecretProvider({}))
     with pytest.raises(VoiceGatewayError, match="2 MB"):
         gateway.transcribe("org-1", b"x" * (2_000_001))
+
+
+def test_bulbul_gateway_returns_decoded_wav_without_writing_file(monkeypatch):
+    wav = b"RIFF" + b"fake-wav-audio"
+
+    class FakeTTS:
+        def convert(self, *, text, language_code, model, speaker, speech_sample_rate, output_audio_codec):
+            assert text == "Plan ready. Review the proposed boxes."
+            assert language_code == "hi-IN"
+            assert model == "bulbul:v4-flash"
+            assert speaker == "speaker-hi"
+            assert speech_sample_rate == 22050
+            assert output_audio_codec == "wav"
+            return types.SimpleNamespace(audios=[base64.b64encode(wav).decode("ascii")])
+
+    class FakeSarvamAI:
+        def __init__(self, *, api_subscription_key, timeout):
+            assert api_subscription_key == "server-secret"
+            self.text_to_speech = FakeTTS()
+
+    module = types.ModuleType("sarvamai")
+    module.SarvamAI = FakeSarvamAI
+    monkeypatch.setitem(sys.modules, "sarvamai", module)
+
+    registry = ModelRegistry()
+    registry.register(sarvam_bulbul_artifact())
+    gateway = VoiceGateway(registry, EnvSecretProvider({"SARVAM_API_KEY": "server-secret"}))
+
+    audio, model_id, version, latency = gateway.synthesize(
+        "org-1",
+        "Plan ready. Review the proposed boxes.",
+        language_code="hi-IN",
+        speaker="speaker-hi",
+    )
+    assert audio == wav
+    assert model_id == "sarvam-bulbul"
+    assert version == "bulbul:v4-flash"
+    assert latency >= 0
+
+
+def test_bulbul_gateway_rejects_unsupported_language_without_provider_call():
+    registry = ModelRegistry()
+    registry.register(sarvam_bulbul_artifact())
+    gateway = VoiceGateway(registry, EnvSecretProvider({"SARVAM_API_KEY": "server-secret"}))
+    with pytest.raises(VoiceGatewayError, match="not enabled"):
+        gateway.synthesize("org-1", "Hello", language_code="ur-PK", speaker="speaker")
