@@ -198,7 +198,7 @@ class Hud(QWidget):
     submitted = Signal(str)
     mode_chosen = Signal(str, str, bool)           # text, mode, remember
     stop_clicked = Signal()
-    mic_clicked = Signal()
+    mic_clicked = Signal()\n    mic_pressed = Signal()\n    mic_released = Signal()
     calibrate_clicked = Signal()
     undo_clicked = Signal()
     transcript_confirmed = Signal(str)
@@ -231,7 +231,7 @@ class Hud(QWidget):
         row = QHBoxLayout()
         self.input = QLineEdit(); self.input.setPlaceholderText("e.g. annotate the crates in frames 10 to 40")
         self.input.returnPressed.connect(self._send)
-        self.btn_mic = QPushButton("🎤"); self.btn_mic.setFixedWidth(40); self.btn_mic.clicked.connect(self.mic_clicked)
+        self.btn_mic = QPushButton("Hold to speak"); self.btn_mic.setFixedWidth(112)\n        self.btn_mic.setToolTip("Hold while speaking; release to review the transcript.")\n        self.btn_mic.pressed.connect(self.mic_pressed)\n        self.btn_mic.released.connect(self.mic_released)
         row.addWidget(self.input); row.addWidget(self.btn_mic)
         v.addLayout(row)
         # mode choice
