@@ -15,7 +15,7 @@ from .model_registry import ModelArtifact, ModelRegistry
 from .contracts import ModelRole
 from .voice import sarvam_bulbul_artifact, sarvam_saaras_artifact
 from .object_store import LocalObjectStore, S3ObjectStore
-from .queue import InMemoryWorkQueue, RedisWorkQueue
+from .queue import InMemoryWorkQueue, RedisWorkQueue, SqsWorkQueue
 from .run_service import build_hosted_service
 from .secrets import EnvSecretProvider
 
@@ -23,8 +23,24 @@ from .secrets import EnvSecretProvider
 def build_app_from_env():
     db_url = os.environ.get("PVH_DATABASE_URL", "sqlite:///pvh_local.db")
     db = SaaSDatabase(db_url)
+    queue_backend = os.environ.get("PVH_QUEUE_BACKEND", "").strip().lower()
     redis_url = os.environ.get("PVH_REDIS_URL")
-    queue = RedisWorkQueue(redis_url) if redis_url else InMemoryWorkQueue()
+    if queue_backend == "sqs":
+        queue_url = os.environ.get("PVH_SQS_INFERENCE_QUEUE_URL", "").strip()
+        if not queue_url:
+            raise RuntimeError("PVH_SQS_INFERENCE_QUEUE_URL is required when PVH_QUEUE_BACKEND=sqs")
+        queue = SqsWorkQueue(
+            {"inference": queue_url},
+            region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"),
+        )
+    elif queue_backend == "redis" or (not queue_backend and redis_url):
+        if not redis_url:
+            raise RuntimeError("PVH_REDIS_URL is required when PVH_QUEUE_BACKEND=redis")
+        queue = RedisWorkQueue(redis_url)
+    elif queue_backend in {"", "memory", "in_memory"}:
+        queue = InMemoryWorkQueue()
+    else:
+        raise RuntimeError(f"Unsupported PVH_QUEUE_BACKEND: {queue_backend!r}")
     bucket = os.environ.get("PVH_S3_BUCKET")
     object_store = (
         S3ObjectStore(bucket, endpoint_url=os.environ.get("S3_ENDPOINT_URL"))
