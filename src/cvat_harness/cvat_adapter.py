@@ -241,22 +241,76 @@ class CvatSdkAdapter:
             label = by_id.get(self._get(shape, "label_id"), str(self._get(shape, "label_id", "")))
         if typ in ("rectangle", "box") and len(pts) >= 4:
             box = tuple(float(x) for x in pts[:4])
+            typ = "rectangle"
         elif typ in ("polygon", "polyline") and len(pts) >= 6:
             xs, ys = pts[0::2], pts[1::2]
-            box = (min(xs), min(ys), max(xs), max(ys))
+            box = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+            typ = "polygon" if typ == "polygon" else "polyline"
+        elif typ == "mask" and len(pts) >= 5:
+            x1, y1, x2, y2 = (float(v) for v in pts[-4:])
+            box = (x1, y1, x2 + 1, y2 + 1)
         else:
             return None
-        return {"label": label, "box": box, "mask": None,
-                "attributes": self._attributes(shape, attribute_names),
-                "id": self._get(shape, "id"), "frame": self._get(shape, "frame")}
+        return {
+            "label": label,
+            "type": typ,
+            "points": [float(v) for v in pts],
+            "box": box,
+            "mask": None,
+            "attributes": self._attributes(shape, attribute_names),
+            "id": self._get(shape, "id"),
+            "frame": self._get(shape, "frame"),
+        }
 
-    def get_frames(self, task_id):
+    def get_frame(self, task_id: int, frame: int) -> np.ndarray:
+        """Fetch one original-quality RGB frame without downloading the complete task."""
         import io
         from PIL import Image
-        task = self.client.tasks.retrieve(task_id)
+
+        task = self._task(task_id)
+        info = task.get_frames_info()
+        if frame < 0 or frame >= len(info):
+            raise IndexError(f"frame {frame} is outside task {task_id}")
+        return np.array(
+            Image.open(io.BytesIO(task.get_frame(int(frame), quality="original").read())).convert("RGB")
+        )
+
+    def iter_frames(
+        self,
+        task_id: int,
+        start: int = 0,
+        end: int | None = None,
+        chunk_size: int = 300,
+    ):
+        """Yield bounded original-quality frame chunks; never materialize a whole video."""
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be positive")
+        task = self._task(task_id)
+        frame_count = len(task.get_frames_info())
+        lo = max(0, int(start))
+        hi = frame_count - 1 if end is None else min(frame_count - 1, int(end))
+        if lo > hi:
+            return
+        for chunk_start in range(lo, hi + 1, chunk_size):
+            chunk_end = min(hi, chunk_start + chunk_size - 1)
+            images = []
+            for frame_index in range(chunk_start, chunk_end + 1):
+                images.append(self.get_frame(task_id, frame_index))
+            yield chunk_start, chunk_end, images
+
+    def get_frames(self, task_id):
+        """Compatibility helper for small tasks; production workers must use iter_frames."""
+        task = self._task(task_id)
         n = len(task.get_frames_info())
-        return [np.array(Image.open(io.BytesIO(task.get_frame(i, quality="original").read())).convert("RGB"))
-                for i in range(n)]
+        return [self.get_frame(task_id, index) for index in range(n)]
+
+    def get_label_names(self, task_id: int) -> list[str]:
+        task = self._task(task_id)
+        return sorted(
+            str(self._get(label, "name"))
+            for label in self._labels(task)
+            if self._get(label, "name")
+        )
 
     def existing_shapes(self, task_id, frame):
         task = self._task(task_id)
@@ -270,6 +324,114 @@ class CvatSdkAdapter:
             if decoded:
                 out.append(decoded)
         return out
+
+    def read_annotations(self, task_id: int, frame: int) -> list[dict]:
+        """Read server shapes for one frame, retaining mask/polygon points for digests."""
+        task = self._task(task_id)
+        by_id, _ = self._label_maps(task)
+        attribute_names = self._attribute_names(task)
+        output = []
+        for shape in self._annotation_shapes(task):
+            if int(self._get(shape, "frame", -1)) != int(frame):
+                continue
+            decoded = self._decode_shape(shape, by_id, attribute_names)
+            if decoded is not None:
+                output.append(decoded)
+        return output
+
+    def create_draft_shapes(self, task_id: int, shapes: list[dict]) -> list[dict]:
+        """Create explicit rectangle/mask/polygon shapes using CVAT's partial-update API."""
+        if not shapes:
+            return []
+        task = self._task(task_id)
+        _, label_ids = self._label_maps(task)
+        try:
+            from cvat_sdk import models
+        except (ImportError, AttributeError):
+            raise RuntimeError("cvat-sdk is required for annotation writeback") from None
+
+        requests = []
+        expected = []
+        for shape in shapes:
+            label = str(shape.get("label") or "")
+            label_id = label_ids.get(label)
+            if label_id is None:
+                raise ValueError(f"label {label!r} is not present in CVAT task {task_id}")
+            shape_type = str(shape.get("type", "rectangle"))
+            if shape_type not in {"rectangle", "mask", "polygon"}:
+                raise ValueError(f"unsupported CVAT geometry type {shape_type!r}")
+            points = [float(value) for value in shape.get("points", [])]
+            minimum = 4 if shape_type == "rectangle" else (5 if shape_type == "mask" else 6)
+            if len(points) < minimum or (shape_type == "polygon" and len(points) % 2):
+                raise ValueError(f"invalid {shape_type} geometry points")
+            attrs = dict(shape.get("attributes", {}) or {})
+            if not attrs.get("run_id"):
+                raise ValueError("CVAT draft shapes must include run_id for safe ownership and undo")
+            specs = self._attribute_specs(task, label_id)
+            if "run_id" not in specs:
+                raise ValueError(
+                    f"CVAT label {label!r} must define a run_id attribute before automated writeback"
+                )
+            encoded_attrs = []
+            attr_cls = getattr(models, "AttributeValRequest", None)
+            for name, value in attrs.items():
+                spec_id = specs.get(str(name))
+                if spec_id is None:
+                    continue
+                item = {
+                    "spec_id": spec_id,
+                    "value": str(value).lower() if isinstance(value, bool) else str(value),
+                }
+                encoded_attrs.append(attr_cls(**item) if attr_cls else item)
+            requests.append(models.LabeledShapeRequest(
+                frame=int(shape["frame"]),
+                label_id=int(label_id),
+                type=shape_type,
+                points=points,
+                attributes=encoded_attrs,
+            ))
+            expected.append({
+                "frame": int(shape["frame"]),
+                "label": label,
+                "type": shape_type,
+                "points": points,
+                "attributes": attrs,
+            })
+
+        patch = models.PatchedLabeledDataRequest(shapes=requests)
+        # The low-level API returns the created LabeledData including server-assigned IDs;
+        # the high-level Task.update_annotations wrapper intentionally discards that response.
+        created_data, _response = self.client.api_client.tasks_api.partial_update_annotations(
+            id=int(task_id),
+            action="create",
+            patched_labeled_data_request=patch,
+        )
+        created_shapes = list(self._get(created_data, "shapes", []) or [])
+        if len(created_shapes) != len(expected):
+            raise RuntimeError(
+                "CVAT create response count did not match the approved shape payload; "
+                "writeback must enter reconciliation"
+            )
+        output = []
+        for created in created_shapes:
+            decoded = self._decode_shape(
+                created,
+                {self._get(label, "id"): self._get(label, "name") for label in self._labels(task)},
+                self._attribute_names(task),
+            )
+            if decoded is None or decoded.get("id") is None:
+                raise RuntimeError(
+                    "CVAT create response omitted a readable annotation ID; writeback must reconcile"
+                )
+            output.append(decoded)
+        return output
+
+    def delete_annotations_by_ids(self, task_id: int, ids: list[int]) -> None:
+        """Delete only specified server IDs through the official SDK."""
+        if not ids:
+            return
+        task = self._task(task_id)
+        task.remove_annotations(ids=[int(value) for value in ids])
 
     def write_shapes(self, task_id, frame, shapes):
         task = self._task(task_id)
