@@ -108,17 +108,20 @@ class WritebackService:
             raise WriteConflictError("No CVAT adapter is configured for the authorized project")
         return adapter
 
-    @staticmethod
     def current_revision(
+        self,
         task_id: int,
         frame_start: int,
         frame_end: int,
         *,
-        adapter: Any,
+        adapter: Any | None = None,
     ) -> str:
+        selected_adapter = adapter or self.adapter
+        if selected_adapter is None:
+            raise WriteConflictError("An adapter must be resolved for current revision reads")
         by_frame: dict[int, list[dict[str, Any]]] = {}
         for fi in range(frame_start, frame_end + 1):
-            by_frame[fi] = adapter.read_annotations(task_id, fi)
+            by_frame[fi] = selected_adapter.read_annotations(task_id, fi)
         return compute_revision_digest(by_frame)
 
     def _chunk_payload_shapes(self, chunk: RunChunk, proposals: list[ProposalRecord]) -> list[dict[str, Any]]:
@@ -164,8 +167,6 @@ class WritebackService:
         trace_id: str,
     ) -> tuple[WriteReceipt, ReadbackResult | None]:
         """Validate approval, record exactly one intent, mutate through project CVAT and read back."""
-        now = dt.datetime.now(dt.timezone.utc)
-
         # First snapshot validates tenant scope and the exact payload digest before network access.
         with self.db.Session() as session:
             run = session.get(HostedRun, run_id)
@@ -203,12 +204,10 @@ class WritebackService:
         if approval.base_revision != live_revision:
             raise WriteConflictError("Stale CVAT revision; annotations changed since preview")
 
-        expires_at = now + dt.timedelta(seconds=approval.ttl_seconds)
-        if expires_at <= now:
-            raise WriteConflictError("Approval expired")
-
         # Re-open the transaction and revalidate all mutable run/chunk/payload state before
         # consuming the nonce and recording the one durable mutation intent.
+        now = dt.datetime.now(dt.timezone.utc)
+        expires_at = now + dt.timedelta(seconds=approval.ttl_seconds)
         with self.db.Session.begin() as session:
             run = session.get(HostedRun, run_id)
             if run is None or run.organization_id != organization_id or run.project_id != project_id:
@@ -495,7 +494,7 @@ class WritebackService:
         # Read back after delete to verify every requested deletion succeeded.
         after_ids: set[int] = set()
         for fi in frames_touched:
-            for row in self.adapter.read_annotations(task_id, fi):
+            for row in adapter.read_annotations(task_id, fi):
                 if row.get("id") is not None:
                     after_ids.add(int(row["id"]))
         still_present = [sid for sid in to_delete if sid in after_ids]
