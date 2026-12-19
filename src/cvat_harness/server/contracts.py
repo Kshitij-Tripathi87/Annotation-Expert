@@ -96,6 +96,7 @@ class ModelRole(str, enum.Enum):
     VERIFIER_VLM = "verifier_vlm"
     EMBEDDER = "embedder"
     SPEECH_ASR = "speech_asr"
+    SPEECH_TTS = "speech_tts"
 
 
 class ToolCategory(str, enum.Enum):
