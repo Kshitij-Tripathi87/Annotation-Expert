@@ -39,8 +39,8 @@ class Sam3BackendConfig:
     video_output_probability_threshold: float = 0.5
     max_num_objects: int = 16
     multiplex_count: int = 16
-    use_fa3: bool = True
-    use_rope_real: bool = True
+    use_fa3: bool = False
+    use_rope_real: bool = False
     compile: bool = False
     warm_up: bool = False
     async_loading_frames: bool = True
@@ -175,7 +175,7 @@ class Sam3Backend:
                 return self._video_predictor
             if self.config.video_checkpoint is None:
                 raise SamBackendError("No approved SAM 3.1 video checkpoint is configured")
-            if self.config.device != "cuda":
+            if not self.config.device.startswith("cuda"):
                 raise SamBackendError(
                     "SAM 3.1 Object Multiplex video inference requires a CUDA worker; "
                     "select an installed CPU/local tracker profile instead"
@@ -185,6 +185,13 @@ class Sam3Backend:
                 self._video_predictor = self._video_factory(self.config, checkpoint)
             else:
                 try:
+                    import torch
+                    if not torch.cuda.is_available():
+                        raise SamBackendError("CUDA runtime is unavailable for SAM 3.1 video inference")
+                    if not torch.cuda.is_bf16_supported():
+                        raise SamBackendError(
+                            "The selected GPU does not support the BF16 runtime required by SAM 3.1 video"
+                        )
                     from sam3.model_builder import build_sam3_multiplex_video_predictor
                 except ImportError:
                     raise SamBackendError(
@@ -224,9 +231,17 @@ class Sam3Backend:
         if not prompt.strip() or not label.strip():
             raise ValueError("SAM prompt and CVAT label must be non-empty")
         h, w = frame.shape[:2]
-        threshold = confidence_threshold or self.config.image_confidence_threshold
+        threshold = self.config.image_confidence_threshold if confidence_threshold is None else confidence_threshold
         if not 0.0 < threshold < 1.0:
             raise ValueError("confidence_threshold must be between 0 and 1")
+        if np.issubdtype(frame.dtype, np.floating):
+            finite = np.nan_to_num(frame, nan=0.0, posinf=255.0, neginf=0.0)
+            if finite.size and float(finite.max()) <= 1.0 and float(finite.min()) >= 0.0:
+                frame = np.rint(finite * 255.0).astype(np.uint8)
+            else:
+                frame = np.clip(finite, 0.0, 255.0).astype(np.uint8)
+        else:
+            frame = np.clip(frame, 0, 255).astype(np.uint8)
         try:
             from PIL import Image
         except ImportError:
@@ -234,7 +249,7 @@ class Sam3Backend:
 
         with self._lock:
             processor = self._load_image_processor()
-            state = processor.set_image(Image.fromarray(frame.astype(np.uint8), mode="RGB"))
+            state = processor.set_image(Image.fromarray(frame, mode="RGB"))
             for box, positive in ((positive_box, True), (negative_box, False)):
                 if box is None:
                     continue
@@ -279,6 +294,8 @@ class Sam3Backend:
         """Start a SAM 3.1 session over a worker-owned video file or extracted-frame folder."""
         root = Path(self.config.workspace_root).expanduser().resolve()
         path = Path(resource_path).expanduser().resolve()
+        if not root.is_dir():
+            raise FileNotFoundError(f"Assigned worker workspace does not exist: {root}")
         if not path.exists():
             raise FileNotFoundError(f"Video session resource does not exist: {path}")
         try:
@@ -317,6 +334,10 @@ class Sam3Backend:
             raise SamBackendError("Unknown or expired SAM 3.1 video session")
         if frame_index < 0:
             raise ValueError("frame_index must be non-negative")
+        if not text and points is None and box is None:
+            raise ValueError("At least one text, point or box prompt is required")
+        if text is not None and (not text.strip() or len(text) > 512):
+            raise ValueError("Video text prompt must contain 1 to 512 characters")
         request: dict[str, Any] = {
             "type": "add_prompt",
             "session_id": session_id,
@@ -325,8 +346,12 @@ class Sam3Backend:
         if text:
             request["text"] = text
         if points is not None:
-            if point_labels is None or len(points) != len(point_labels):
+            if not points or point_labels is None or len(points) != len(point_labels):
                 raise ValueError("point_labels must be provided for every point")
+            if any(len(point) != 2 or any(not 0.0 <= float(v) <= 1.0 for v in point) for point in points):
+                raise ValueError("Video point prompts must use normalized [0,1] image coordinates")
+            if any(int(label) not in (0, 1) for label in point_labels):
+                raise ValueError("SAM point labels must be 0 (negative) or 1 (positive)")
             request["points"] = points
             request["point_labels"] = point_labels
         if box is not None:
@@ -384,6 +409,8 @@ class Sam3Backend:
         if not isinstance(result, dict):
             raise SamBackendError("SAM 3.1 returned a malformed video result")
         frame_index = int(result.get("frame_index", -1))
+        if frame_index < 0:
+            raise SamBackendError("SAM 3.1 returned an invalid frame index")
         outputs = result.get("outputs") or {}
         object_ids = _to_numpy(outputs.get("out_obj_ids", [])).reshape(-1)
         masks_value = outputs.get("out_binary_masks")
