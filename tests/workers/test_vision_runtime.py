@@ -26,7 +26,17 @@ def test_sam_proposer_uses_authoritative_cvAT_labels_and_emits_review_masks():
     )
     image = np.zeros((12, 16, 3), dtype=np.uint8)
 
-    proposals = proposer(image, 7, {"classes": [], "label_names": ["helmet", "vest"]})
+    proposals = proposer(image, 7, {
+        "organization_id": "org-1",
+        "project_id": "project-1",
+        "run_id": "run-1",
+        "task_id": 10,
+        "job_id": 20,
+        "frame_start": 0,
+        "frame_end": 12,
+        "classes": [],
+        "label_names": ["helmet", "vest"],
+    })
 
     assert len(proposals) == 2
     assert [call[0] for call in backend.calls] == ["helmet", "vest"]
@@ -43,4 +53,14 @@ def test_sam_proposer_refuses_to_guess_labels_or_prompt_without_cvat_context():
         VisionModelIdentity("sam3-image", "qualified-v1"),
     )
     with pytest.raises(ValueError, match="No CVAT label names"):
-        proposer(np.zeros((8, 8, 3), dtype=np.uint8), 0, {"classes": [], "label_names": []})
+        proposer(np.zeros((8, 8, 3), dtype=np.uint8), 0, {
+            "organization_id": "org-1",
+            "project_id": "project-1",
+            "run_id": "run-1",
+            "task_id": 10,
+            "job_id": 20,
+            "frame_start": 0,
+            "frame_end": 0,
+            "classes": [],
+            "label_names": [],
+        })
