@@ -6,8 +6,10 @@ services and are rejected at catalogue registration time.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Iterable
 
 from .contracts import CLOSED_TOOL_REGISTRY, ModelRole, ToolCategory
@@ -261,6 +263,23 @@ class AgentCatalog:
 
     def list(self) -> tuple[AgentDefinition, ...]:
         return tuple(sorted(self._definitions.values(), key=lambda item: item.agent_id))
+
+    def verify_bundle_catalog(self, path: str | Path) -> None:
+        """Ensure the signed catalogue asset describes this exact agent-capability code build."""
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise AgentCatalogError("Signed agent catalogue asset is missing or malformed") from None
+        expected_ids = sorted({agent.agent_id for agent in self._definitions.values()})
+        if (
+            not isinstance(payload, dict)
+            or payload.get("schema_version") != 1
+            or payload.get("catalog_version") != "1.0.0"
+            or payload.get("agent_ids") != expected_ids
+        ):
+            raise AgentCatalogError(
+                "Signed agent catalogue does not match the installed agent capability definitions"
+            )
 
     def resolve(self, agent_id: str, profile: RuntimeProfile, *, version: str | None = None) -> AgentResolution:
         definition = self.get(agent_id, version)
