@@ -163,13 +163,16 @@ class WritebackService:
         approval: ChunkApprovalRequest,
         trace_id: str,
     ) -> tuple[WriteReceipt, ReadbackResult | None]:
+        """Validate approval, record exactly one intent, mutate through project CVAT and read back."""
         now = dt.datetime.now(dt.timezone.utc)
-        with self.db.Session.begin() as s:
-            run = s.get(HostedRun, run_id)
+
+        # First snapshot validates tenant scope and the exact payload digest before network access.
+        with self.db.Session() as session:
+            run = session.get(HostedRun, run_id)
             if run is None or run.organization_id != organization_id or run.project_id != project_id:
                 raise WriteConflictError("Run not found in authorized tenant/project scope")
             chunk = (
-                s.query(RunChunk)
+                session.query(RunChunk)
                 .filter(RunChunk.run_id == run_id, RunChunk.chunk_index == chunk_index)
                 .one_or_none()
             )
@@ -177,163 +180,114 @@ class WritebackService:
                 raise WriteConflictError("Chunk not found")
             if chunk.status not in ("pending_review", "chunk_review"):
                 raise WriteConflictError(f"Chunk status {chunk.status!r} cannot be approved for write")
-
-            # Reject replayed approval nonce.
-            replayed = (
-                s.query(ApprovalRecord)
-                .filter(ApprovalRecord.organization_id == organization_id, ApprovalRecord.nonce == approval.nonce)
-                .one_or_none()
-            )
-            if replayed is not None:
-                raise WriteConflictError("Approval nonce has already been used")
-
             proposals = (
-                s.query(ProposalRecord)
+                session.query(ProposalRecord)
                 .filter(ProposalRecord.chunk_id == chunk.id)
                 .order_by(ProposalRecord.frame, ProposalRecord.object_key)
                 .all()
             )
             shapes = self._chunk_payload_shapes(chunk, proposals)
-            actual_payload_digest = canonical_digest(shapes)
-            if approval.payload_digest != actual_payload_digest:
-                raise WriteConflictError("Approval payload digest does not match staged chunk proposals")
-
-            # Check live CVAT revision before recording approval/intent.
-            task_id = run.task_id
-            frame_start, frame_end = chunk.frame_start, chunk.frame_end
+            expected_payload_digest = canonical_digest(shapes)
+            task_id = int(run.task_id)
+            frame_start = int(chunk.frame_start)
+            frame_end = int(chunk.frame_end)
             chunk_id = chunk.id
+
+        if approval.payload_digest != expected_payload_digest:
+            raise WriteConflictError("Approval payload digest does not match staged chunk proposals")
+
         adapter = self._adapter_for(organization_id, project_id)
-        live_rev = self.current_revision(
+        live_revision = self.current_revision(
             task_id, frame_start, frame_end, adapter=adapter
         )
-        with self.db.Session.begin() as s:
-            run = s.get(HostedRun, run_id)
+        if approval.base_revision != live_revision:
+            raise WriteConflictError("Stale CVAT revision; annotations changed since preview")
+
+        expires_at = now + dt.timedelta(seconds=approval.ttl_seconds)
+        if expires_at <= now:
+            raise WriteConflictError("Approval expired")
+
+        # Re-open the transaction and revalidate all mutable run/chunk/payload state before
+        # consuming the nonce and recording the one durable mutation intent.
+        with self.db.Session.begin() as session:
+            run = session.get(HostedRun, run_id)
             if run is None or run.organization_id != organization_id or run.project_id != project_id:
                 raise WriteConflictError("Run scope changed before write intent")
             chunk = (
-                s.query(RunChunk)
+                session.query(RunChunk)
                 .filter(RunChunk.run_id == run_id, RunChunk.chunk_index == chunk_index)
                 .one_or_none()
             )
-            if chunk is None or chunk.id != chunk_id:
+            if chunk is None or chunk.id != chunk_id or chunk.status not in ("pending_review", "chunk_review"):
                 raise WriteConflictError("Chunk changed before write intent")
             proposals = (
-                s.query(ProposalRecord)
+                session.query(ProposalRecord)
                 .filter(ProposalRecord.chunk_id == chunk.id)
                 .order_by(ProposalRecord.frame, ProposalRecord.object_key)
                 .all()
             )
             shapes = self._chunk_payload_shapes(chunk, proposals)
             actual_payload_digest = canonical_digest(shapes)
-            if approval.payload_digest != actual_payload_digest:
+            if actual_payload_digest != expected_payload_digest or approval.payload_digest != actual_payload_digest:
                 raise WriteConflictError("Approval payload changed before write intent")
-            if approval.base_revision != live_rev:
-                raise WriteConflictError("Stale CVAT revision; annotations changed since preview")
-            expires_at = now + dt.timedelta(seconds=approval.ttl_seconds)
-            if expires_at <= now:
-                raise WriteConflictError("Approval expired")
             replayed = (
-                s.query(ApprovalRecord)
-                .filter(ApprovalRecord.organization_id == organization_id, ApprovalRecord.nonce == approval.nonce)
+                session.query(ApprovalRecord)
+                .filter(
+                    ApprovalRecord.organization_id == organization_id,
+                    ApprovalRecord.nonce == approval.nonce,
+                )
                 .one_or_none()
             )
             if replayed is not None:
                 raise WriteConflictError("Approval nonce has already been used")
-            app_rec = ApprovalRecord(
-                organization_id=organization_id,
-                project_id=project_id,
-                run_id=run_id,
-                chunk_id=chunk.id,
-                user_id=user_id,
-                payload_digest=actual_payload_digest,
-                base_revision=live_rev,
-                nonce=approval.nonce,
-                expires_at=expires_at,
-                consumed=True,
-            )
-            s.add(app_rec)
+
             intent_digest = canonical_digest(
                 {
                     "run_id": run_id,
-                    "chunk_id": chunk.id,
+                    "chunk_id": chunk_id,
                     "payload_digest": actual_payload_digest,
-                    "before_revision": live_rev,
+                    "before_revision": live_revision,
                     "nonce": approval.nonce,
                 }
+            )
+            session.add(
+                ApprovalRecord(
+                    organization_id=organization_id,
+                    project_id=project_id,
+                    run_id=run_id,
+                    chunk_id=chunk_id,
+                    user_id=user_id,
+                    payload_digest=actual_payload_digest,
+                    base_revision=live_revision,
+                    nonce=approval.nonce,
+                    expires_at=expires_at,
+                    consumed=True,
+                )
             )
             mutation = MutationRecord(
                 organization_id=organization_id,
                 project_id=project_id,
                 run_id=run_id,
-                chunk_id=chunk.id,
+                chunk_id=chunk_id,
                 intent_digest=intent_digest,
-                before_revision=live_rev,
+                before_revision=live_revision,
                 state="intent_recorded",
             )
-            s.add(mutation)
-            s.flush()
+            session.add(mutation)
+            session.flush()
             mutation_id = mutation.id
-            task_id = run.task_id
-            frame_start, frame_end = chunk.frame_start, chunk.frame_end
-            chunk_id = chunk.id
-            if approval.base_revision != live_rev:
-                raise WriteConflictError("Stale CVAT revision; annotations changed since preview")
 
-            expires_at = now + dt.timedelta(seconds=approval.ttl_seconds)
-            if expires_at <= now:
-                raise WriteConflictError("Approval expired")
-
-            app_rec = ApprovalRecord(
-                organization_id=organization_id,
-                project_id=project_id,
-                run_id=run_id,
-                chunk_id=chunk.id,
-                user_id=user_id,
-                payload_digest=actual_payload_digest,
-                base_revision=live_rev,
-                nonce=approval.nonce,
-                expires_at=expires_at,
-                consumed=True,
-            )
-            s.add(app_rec)
-
-            intent_digest = canonical_digest(
-                {
-                    "run_id": run_id,
-                    "chunk_id": chunk.id,
-                    "payload_digest": actual_payload_digest,
-                    "before_revision": live_rev,
-                    "nonce": approval.nonce,
-                }
-            )
-            # Record durable write intent BEFORE issuing any network mutation.
-            mutation = MutationRecord(
-                organization_id=organization_id,
-                project_id=project_id,
-                run_id=run_id,
-                chunk_id=chunk.id,
-                intent_digest=intent_digest,
-                before_revision=live_rev,
-                state="intent_recorded",
-            )
-            s.add(mutation)
-            s.flush()
-            mutation_id = mutation.id
-            task_id = run.task_id
-            frame_start, frame_end = chunk.frame_start, chunk.frame_end
-            chunk_id = chunk.id
-
-        # Execute network mutation outside DB lock so intent survives crashes/timeouts.
+        # Execute the one CVAT mutation outside the database transaction. Its intent is durable.
         try:
             created = adapter.create_draft_shapes(task_id, shapes)
         except TimeoutError as exc:
             return self._mark_reconciliation_required(
-                organization_id, mutation_id, run_id, chunk_index, intent_digest, live_rev,
+                organization_id, mutation_id, run_id, chunk_index, intent_digest, live_revision,
                 f"Write outcome unknown (timeout): {exc}", trace_id,
             ), None
         except Exception as exc:
             return self._mark_reconciliation_required(
-                organization_id, mutation_id, run_id, chunk_index, intent_digest, live_rev,
+                organization_id, mutation_id, run_id, chunk_index, intent_digest, live_revision,
                 f"Write outcome uncertain ({type(exc).__name__}): {exc}", trace_id,
             ), None
 
@@ -342,33 +296,37 @@ class WritebackService:
             {
                 "id": int(item["id"]),
                 "frame": int(item["frame"]),
-                "label": item["label"],
+                "label": str(item["label"]),
                 "type": str(item.get("type", "rectangle")),
-                "points": [int(v) if str(item.get("type", "rectangle")) == "mask" else round(float(v), 2)
-                           for v in item.get("points", item.get("box", []))],
-                "box": [int(v) for v in item.get("box", [])],
-                "attributes": item["attributes"],
+                "points": [
+                    int(value) if str(item.get("type", "rectangle")) == "mask" else round(float(value), 2)
+                    for value in item.get("points", item.get("box", []))
+                ],
+                "box": [int(value) for value in item.get("box", [])],
+                "attributes": item.get("attributes", {}) or {},
                 "content_digest": shape_content_digest(item),
             }
             for item in created
         ]
 
-        # Independent server-side readback verification.
         readback = self._readback(
             adapter, task_id, frame_start, frame_end, mutation_id, written_records
         )
         final_state = "verified" if readback.matched else "conflict"
 
-        with self.db.Session.begin() as s:
-            mut = s.get(MutationRecord, mutation_id)
-            mut.server_ids_json = server_ids
-            mut.written_shapes_json = written_records
-            mut.after_revision = readback.after_revision
-            mut.state = final_state
-            mut.detail = "; ".join(readback.mismatches) if readback.mismatches else "Readback matched approved geometry"
-            chunk = s.get(RunChunk, chunk_id)
+        with self.db.Session.begin() as session:
+            mutation_record = session.get(MutationRecord, mutation_id)
+            mutation_record.server_ids_json = server_ids
+            mutation_record.written_shapes_json = written_records
+            mutation_record.after_revision = readback.after_revision
+            mutation_record.state = final_state
+            mutation_record.detail = (
+                "; ".join(readback.mismatches)
+                if readback.mismatches else "Readback matched approved geometry"
+            )
+            chunk = session.get(RunChunk, chunk_id)
             chunk.status = final_state
-            s.add(
+            session.add(
                 AuditRecord(
                     organization_id=organization_id,
                     actor=user_id,
@@ -389,13 +347,17 @@ class WritebackService:
             run_id=run_id,
             chunk_index=chunk_index,
             intent_digest=intent_digest,
-            before_revision=live_rev,
+            before_revision=live_revision,
             state=final_state,
             server_annotation_ids=server_ids,
             written_count=len(written_records),
-            detail="Readback matched approved geometry" if readback.matched else "; ".join(readback.mismatches),
+            detail=(
+                "Readback matched approved geometry"
+                if readback.matched else "; ".join(readback.mismatches)
+            ),
         )
         return receipt, readback
+
 
     def _mark_reconciliation_required(
         self,
