@@ -432,3 +432,63 @@ def test_pixel_mask_track_identity_is_checkpointed_across_chunks(tmp_path: Path)
         assert tail["mask_points"]
         assert tail["mask_shape"] == [100, 120]
         assert tail["frame"] == 0
+
+
+def test_pixel_mask_track_identity_is_checkpointed_across_chunks(tmp_path: Path):
+    client, svc, worker, adapter, tok = _setup(tmp_path)
+    headers = {"Authorization": f"Bearer {tok}"}
+    request = RunCreateRequest(
+        project_id="proj-1",
+        task_id=100,
+        job_id=200,
+        frame_start=0,
+        frame_end=1,
+        command_text="Annotate the visible part across these frames.",
+        classes=["part"],
+        chunk_frames=1,
+        idempotency_key="e2e-mask-track-checkpoint-001",
+    )
+    response = client.post("/v1/runs", headers=headers, json=request.model_dump(mode="json"))
+    assert response.status_code == 202
+    run_id = response.json()["run_id"]
+
+    def propose_mask(image: np.ndarray, frame: int, ctx: dict) -> list[dict]:
+        mask = np.zeros(image.shape[:2], dtype=bool)
+        mask[20 + frame : 45 + frame, 30 + frame : 60 + frame] = True
+        return [{
+            "label": "part",
+            "mask": mask,
+            "box": [30 + frame, 20 + frame, 60 + frame, 45 + frame],
+            "score": 0.94,
+            "decision": "review",
+            "model_id": "test-sam-mask",
+            "model_version": "v1",
+            "provenance": "local_model",
+            "reasons": ["mask-proposal"],
+        }]
+
+    mask_worker = InferenceWorker(
+        svc.db, svc.queue, svc.events, adapter, propose_mask
+    )
+    assert mask_worker.process_one() is True
+
+    run = client.get(f"/v1/runs/{run_id}", headers=headers).json()
+    assert run["status"] == "CHUNK_REVIEW"
+    assert len(run["chunks"]) == 2
+    first = run["chunks"][0]["proposals"][0]
+    second = run["chunks"][1]["proposals"][0]
+    assert first["geometry_json"]["type"] == "mask"
+    assert second["geometry_json"]["type"] == "mask"
+    assert first["track_id"] == second["track_id"]
+
+    with svc.db.Session() as session:
+        from cvat_harness.server.db import RunChunk
+        persisted = session.query(RunChunk).filter(
+            RunChunk.run_id == run_id,
+            RunChunk.chunk_index == 0,
+        ).one()
+        tail = persisted.checkpoint_json["tail_tracks"][0]
+        assert tail["track_id"] == first["track_id"]
+        assert tail["mask_points"]
+        assert tail["mask_shape"] == [100, 120]
+        assert tail["frame"] == 0
