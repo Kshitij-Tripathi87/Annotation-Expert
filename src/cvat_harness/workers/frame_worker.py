@@ -63,6 +63,13 @@ def process_run_streaming(
     prev_tracks: list[dict[str, Any]] = []
     next_track_num = 1
     total_decisions: Counter[str] = Counter()
+    label_names = list(classes)
+    if not label_names and hasattr(adapter, "get_label_names"):
+        label_names = list(adapter.get_label_names(task_id))
+    if not label_names:
+        raise ValueError(
+            "No CVAT project labels are available for this run; segmentation must not guess labels"
+        )
 
     # Load last completed chunk's checkpoint so restarts preserve track IDs seamlessly.
     with db.Session() as s:
@@ -112,7 +119,15 @@ def process_run_streaming(
         chunk_proposals: list[dict[str, Any]] = []
         chunk_counts: Counter[str] = Counter()
         unresolved_frames: list[int] = []
-        ctx_info = {"selection": selection, "classes": classes, "task_id": task_id}
+        ctx_info = {
+            "selection": selection,
+            "classes": classes or label_names,
+            "label_names": label_names,
+            "task_id": task_id,
+            "job_id": None,
+            "frame_start": c_start,
+            "frame_end": c_end,
+        }
 
         for offset, image in enumerate(frames):
             fi = c_start + offset
