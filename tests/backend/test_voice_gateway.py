@@ -4,12 +4,24 @@ import base64
 import io
 import sys
 import types
+import wave
 
 import pytest
 
 from cvat_harness.server.model_registry import ModelRegistry
 from cvat_harness.server.secrets import EnvSecretProvider
 from cvat_harness.server.voice import VoiceGateway, VoiceGatewayError, sarvam_bulbul_artifact, sarvam_saaras_artifact
+
+
+def make_test_wav(duration_seconds: float = 0.01, sample_rate: int = 16000) -> bytes:
+    buffer = io.BytesIO()
+    frames = int(duration_seconds * sample_rate)
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(bytes(frames * 2))
+    return buffer.getvalue()
 
 
 def install_fake_sarvam(monkeypatch, transcript="இந்த பொருளை track செய்"):
@@ -47,7 +59,7 @@ def test_saaras_gateway_uses_official_sdk_and_returns_language_metadata(monkeypa
 
     result = gateway.transcribe(
         "org-1",
-        b"RIFF" + b"0" * 64,
+        make_test_wav(),
         content_type="audio/wav",
         mode="codemix",
         keyterms=["CVAT", "track ID"],
@@ -63,7 +75,7 @@ def test_saaras_gateway_uses_official_sdk_and_returns_language_metadata(monkeypa
 def test_saaras_gateway_fails_closed_when_org_has_no_asr_model():
     gateway = VoiceGateway(ModelRegistry(), EnvSecretProvider({}))
     with pytest.raises(VoiceGatewayError, match="No approved speech recognition"):
-        gateway.transcribe("org-without-model", b"RIFF" + b"0" * 64)
+        gateway.transcribe("org-without-model", make_test_wav())
 
 
 def test_saaras_gateway_rejects_oversized_audio_before_provider_call():
@@ -116,3 +128,15 @@ def test_bulbul_gateway_rejects_unsupported_language_without_provider_call():
     gateway = VoiceGateway(registry, EnvSecretProvider({"SARVAM_API_KEY": "server-secret"}))
     with pytest.raises(VoiceGatewayError, match="not enabled"):
         gateway.synthesize("org-1", "Hello", language_code="ur-PK", speaker="speaker")
+
+
+def test_saaras_gateway_rejects_audio_longer_than_capture_limit():
+    gateway = VoiceGateway(ModelRegistry(), EnvSecretProvider({}))
+    with pytest.raises(VoiceGatewayError, match="12 seconds"):
+        gateway.transcribe("org-1", make_test_wav(duration_seconds=12.5))
+
+
+def test_saaras_gateway_rejects_wrong_sample_rate_before_provider_call():
+    gateway = VoiceGateway(ModelRegistry(), EnvSecretProvider({}))
+    with pytest.raises(VoiceGatewayError, match="16 kHz"):
+        gateway.transcribe("org-1", make_test_wav(sample_rate=8000))
