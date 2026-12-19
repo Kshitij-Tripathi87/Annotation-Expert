@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "policy_id": "cvat-harness-supervised-annotation",
+  "version": "1.0.0",
+  "require_human_review": true,
+  "allow_agent_approval": false,
+  "allow_agent_write": false,
+  "max_frames_per_run": 3000,
+  "max_chunk_frames": 300,
+  "max_proposals_per_frame": 24,
+  "allowed_model_ids": [
+    "sam3-image"
+  ],
+  "allowed_actions": [
+    "track_selected_part",
+    "annotate_range"
+  ],
+  "allowed_geometry_types": [
+    "rectangle",
+    "mask",
+    "polygon"
+  ]
+}
