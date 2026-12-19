@@ -20,6 +20,11 @@ jobs:
       QT_QPA_PLATFORM: offscreen
       PYTHONUNBUFFERED: "1"
     steps:
+      # This repository uses Git's SHA-256 object format. Configure init
+      # before actions/checkout creates its local repository, otherwise the
+      # runner initializes SHA-1 and fetch fails with "mismatched algorithms".
+      - name: Configure Git object format
+        run: git config --global init.defaultObjectFormat sha256
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
