@@ -55,11 +55,14 @@ class MockCVAT:
         t = self.tasks[task_id]
         rows = [copy.deepcopy(a) for a in t["annotations"].values() if int(a["frame"]) == int(frame)]
         for idx, h in enumerate(t["human"].get(frame, [])):
+            box = [int(v) for v in h["box"]]
             rows.append({
                 "id": h.get("id", -(frame * 1000 + idx + 1)),
                 "frame": int(frame),
                 "label": h["label"],
-                "box": [int(v) for v in h["box"]],
+                "type": "rectangle",
+                "points": list(h.get("points", box)),
+                "box": box,
                 "attributes": copy.deepcopy(h.get("attributes", {"source": "human"})),
             })
         return rows
@@ -72,15 +75,22 @@ class MockCVAT:
         for s in shapes:
             sid = self._next_id
             self._next_id += 1
+            shape_type = str(s.get("type", "rectangle"))
+            points = [float(v) for v in s.get("points", s.get("box", []))]
             rec = {
                 "id": sid,
                 "frame": int(s["frame"]),
                 "label": str(s["label"]),
-                "box": [int(v) for v in s["box"]],
+                "type": shape_type,
+                "points": points,
                 "attributes": copy.deepcopy(s.get("attributes", {})),
             }
+            if shape_type == "rectangle":
+                rec["box"] = [int(v) for v in points[:4]]
+            elif "box" in s:
+                rec["box"] = [int(v) for v in s["box"]]
             stored = copy.deepcopy(rec)
-            if self.inject_readback_mismatch:
+            if self.inject_readback_mismatch and "box" in stored:
                 stored["box"][0] += 5
             t["annotations"][sid] = stored
             created.append(rec)
@@ -96,6 +106,8 @@ class MockCVAT:
         ann = self.tasks[task_id]["annotations"][int(annotation_id)]
         if box is not None:
             ann["box"] = [int(v) for v in box]
+            if ann.get("type", "rectangle") == "rectangle":
+                ann["points"] = [int(v) for v in box]
         if label is not None:
             ann["label"] = str(label)
 
