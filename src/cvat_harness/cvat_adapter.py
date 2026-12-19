@@ -31,13 +31,73 @@ class MockCVAT:
 
     def __init__(self):
         self.tasks: dict[int, dict] = {}
+        self._next_id = 1
+        self.inject_write_timeout = False
+        self.inject_readback_mismatch = False
 
     def add_task(self, task_id, frames, human=None, gold=None):
         self.tasks[task_id] = {"frames": frames, "human": human or {}, "gold": gold or {},
-                               "predicted": {}, "current": {}}
+                               "predicted": {}, "current": {}, "annotations": {}}
 
     def get_frames(self, task_id):
         return self.tasks[task_id]["frames"]
+
+    def iter_frames(self, task_id: int, start: int = 0, end: int | None = None, chunk_size: int = 300):
+        """Yield bounded (chunk_start, chunk_end, frames_list) slices without copying the full task."""
+        frames = self.tasks[task_id]["frames"]
+        lo = max(0, int(start))
+        hi = len(frames) - 1 if end is None else min(len(frames) - 1, int(end))
+        for a in range(lo, hi + 1, max(1, int(chunk_size))):
+            b = min(hi, a + chunk_size - 1)
+            yield a, b, list(frames[a : b + 1])
+
+    def read_annotations(self, task_id: int, frame: int) -> list[dict]:
+        t = self.tasks[task_id]
+        rows = [copy.deepcopy(a) for a in t["annotations"].values() if int(a["frame"]) == int(frame)]
+        for idx, h in enumerate(t["human"].get(frame, [])):
+            rows.append({
+                "id": h.get("id", -(frame * 1000 + idx + 1)),
+                "frame": int(frame),
+                "label": h["label"],
+                "box": [int(v) for v in h["box"]],
+                "attributes": copy.deepcopy(h.get("attributes", {"source": "human"})),
+            })
+        return rows
+
+    def create_draft_shapes(self, task_id: int, shapes: list[dict]) -> list[dict]:
+        if self.inject_write_timeout:
+            raise TimeoutError("Simulated CVAT write timeout (outcome unknown)")
+        t = self.tasks[task_id]
+        created: list[dict] = []
+        for s in shapes:
+            sid = self._next_id
+            self._next_id += 1
+            rec = {
+                "id": sid,
+                "frame": int(s["frame"]),
+                "label": str(s["label"]),
+                "box": [int(v) for v in s["box"]],
+                "attributes": copy.deepcopy(s.get("attributes", {})),
+            }
+            stored = copy.deepcopy(rec)
+            if self.inject_readback_mismatch:
+                stored["box"][0] += 5
+            t["annotations"][sid] = stored
+            created.append(rec)
+        return created
+
+    def delete_annotations_by_ids(self, task_id: int, ids: list[int]) -> None:
+        t = self.tasks[task_id]
+        for sid in ids:
+            t["annotations"].pop(int(sid), None)
+
+    def simulate_human_edit(self, task_id: int, annotation_id: int, *, box=None, label=None) -> None:
+        """Mutate an existing agent-created shape to simulate a human edit after write."""
+        ann = self.tasks[task_id]["annotations"][int(annotation_id)]
+        if box is not None:
+            ann["box"] = [int(v) for v in box]
+        if label is not None:
+            ann["label"] = str(label)
 
     def existing_shapes(self, task_id, frame):
         return self.tasks[task_id]["human"].get(frame, [])
@@ -320,13 +380,31 @@ class CvatSdkAdapter:
     def restore_state(self, task_id, state):
         task = self._task(task_id)
         attribute_names = self._attribute_names(task)
-        owned = [s for s in self._annotation_shapes(task) if self._is_harness_shape(s, attribute_names)]
-        ids = [self._get(s, "id") for s in owned]
-        if any(i is None for i in ids):
-            raise RuntimeError("cannot safely undo CVAT drafts because the server returned shapes without IDs")
+        saved_by_id = {}
+        saved_unidentified = []
+        for original in state or []:
+            d = self._model_dict(original)
+            if d.get("id") is not None:
+                saved_by_id[int(d["id"])] = d
+            else:
+                saved_unidentified.append(d)
 
-        # Recreate the original SDK payloads as-is. In particular, don't turn
-        # masks/polygons/tracks into bounding rectangles during undo.
+        # Only delete harness-owned shapes whose current server content STILL matches
+        # what was originally saved. Never delete a shape modified later by a human.
+        owned = [s for s in self._annotation_shapes(task) if self._is_harness_shape(s, attribute_names)]
+        ids = []
+        for current in owned:
+            cid = self._get(current, "id")
+            if cid is None:
+                raise RuntimeError("cannot safely undo CVAT drafts because the server returned shapes without IDs")
+            cur_dict = self._model_dict(current)
+            saved = saved_by_id.get(int(cid))
+            if saved is not None and saved != cur_dict:
+                continue  # Human modified this annotation after the agent wrote it; preserve it.
+            ids.append(cid)
+
+        # Recreate only saved shapes that are not preserved in-place.
+        preserved_ids = {int(self._get(s, "id")) for s in owned if self._get(s, "id") not in ids}
         create_params = []
         try:
             from cvat_sdk import models
@@ -335,7 +413,9 @@ class CvatSdkAdapter:
             request_cls = None
         for original in state or []:
             payload = self._model_dict(original)
-            payload.pop("id", None)  # the server assigns new annotation IDs
+            oid = payload.pop("id", None)
+            if oid is not None and int(oid) in preserved_ids:
+                continue
             if request_cls:
                 try:
                     create_params.append(request_cls(**payload))

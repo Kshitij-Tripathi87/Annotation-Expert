@@ -200,10 +200,12 @@ class Hud(QWidget):
     stop_clicked = Signal()
     mic_clicked = Signal()
     calibrate_clicked = Signal()
+    undo_clicked = Signal()
+    transcript_confirmed = Signal(str)
     answered = Signal(bool)
     chunk_answered = Signal(str)                     # approve | reject | stop
 
-    def __init__(self, corner: str = "top-right", width: int = 360):
+    def __init__(self, corner: str = "top-right", width: int = 360, supervised_only: bool = False):
         super().__init__()
         self.setObjectName("hud")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
@@ -212,6 +214,7 @@ class Hud(QWidget):
         self.setStyleSheet(STYLE)
         self.setFixedWidth(width)
         self.corner = corner
+        self.supervised_only = supervised_only
         self._pending_text = ""
         v = QVBoxLayout(self); v.setContentsMargins(14, 12, 14, 12); v.setSpacing(8)
         head = QHBoxLayout()
@@ -239,8 +242,20 @@ class Hud(QWidget):
         self.remember = QCheckBox("Remember for this session")
         self.btn_watch.clicked.connect(lambda: self._choose("supervised"))
         self.btn_auto.clicked.connect(lambda: self._choose("autonomous"))
+        if self.supervised_only:
+            self.btn_auto.setEnabled(False)
+            self.btn_auto.setToolTip("Disabled in supervised enterprise trial milestone")
+            self.btn_auto.hide()
         m.addWidget(self.btn_watch); m.addWidget(self.btn_auto); m.addWidget(self.remember)
         v.addWidget(self.mode_box); self.mode_box.hide()
+        # transcript review box (voice commands must be confirmed before execution)
+        self.transcript_box = QWidget(); tr = QVBoxLayout(self.transcript_box); tr.setContentsMargins(0, 0, 0, 0)
+        self.transcript_label = QLabel("Review transcript before running:"); self.transcript_label.setObjectName("dim")
+        self.transcript_edit = QLineEdit()
+        self.btn_confirm_transcript = QPushButton("Confirm transcript"); self.btn_confirm_transcript.setObjectName("go")
+        self.btn_confirm_transcript.clicked.connect(self._confirm_transcript)
+        tr.addWidget(self.transcript_label); tr.addWidget(self.transcript_edit); tr.addWidget(self.btn_confirm_transcript)
+        v.addWidget(self.transcript_box); self.transcript_box.hide()
         # approval
         self.ask_box = QWidget(); a = QVBoxLayout(self.ask_box); a.setContentsMargins(0, 0, 0, 0)
         self.ask_label = QLabel(""); self.ask_label.setWordWrap(True)
@@ -258,6 +273,8 @@ class Hud(QWidget):
         self.plan = QLabel(""); self.plan.setObjectName("dim"); self.plan.setWordWrap(True); v.addWidget(self.plan)
         self.btn_stop = QPushButton("■  Stop now"); self.btn_stop.setObjectName("stop")
         self.btn_stop.clicked.connect(self.stop_clicked); v.addWidget(self.btn_stop); self.btn_stop.hide()
+        self.btn_undo = QPushButton("Undo verified run")
+        self.btn_undo.clicked.connect(self.undo_clicked); v.addWidget(self.btn_undo); self.btn_undo.hide()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -293,6 +310,21 @@ class Hud(QWidget):
     def _choose(self, mode: str):
         self.mode_box.hide()
         self.mode_chosen.emit(self._pending_text, mode, self.remember.isChecked())
+
+    def show_transcript_review(self, transcript: str):
+        self.transcript_edit.setText(transcript)
+        self.status.setText("Review and confirm the recognized command.")
+        self.transcript_box.show(); self.place()
+
+    def _confirm_transcript(self):
+        text = self.transcript_edit.text().strip()
+        if not text:
+            return
+        self.transcript_box.hide(); self.place()
+        self.transcript_confirmed.emit(text)
+
+    def show_undo_button(self, visible: bool):
+        self.btn_undo.setVisible(visible); self.place()
 
     def show_ask(self, question: str):
         self._ask_kind = "tool"

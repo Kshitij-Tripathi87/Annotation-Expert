@@ -1,0 +1,514 @@
+"""Deterministic orchestrator owning the run state machine, planning, and approval gates."""
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from sqlalchemy import select
+
+from .auth import Principal
+from .contracts import (
+    ChunkApprovalRequest,
+    InterpretedPlan,
+    ModelRole,
+    PlanStep,
+    Role,
+    RunCreateRequest,
+    RunState,
+    UndoReceipt,
+    WriteReceipt,
+    canonical_digest,
+    validate_transition,
+)
+from .db import (
+    AuditRecord,
+    HostedRun,
+    ProjectPolicy,
+    ProposalRecord,
+    RunChunk,
+    SaaSDatabase,
+)
+from .events import EventLog
+from .model_gateway import ModelGateway, ModelGatewayError
+from .queue import WorkQueue
+from .tenancy import enforce_project_scope, enforce_role
+from .writeback import WritebackService
+
+INFERENCE_QUEUE = "inference"
+
+
+class Orchestrator:
+    """Single deterministic state machine for hosted SaaS runs."""
+
+    def __init__(
+        self,
+        db: SaaSDatabase,
+        queue: WorkQueue,
+        events: EventLog,
+        writeback: WritebackService,
+        model_gateway: ModelGateway | None = None,
+    ):
+        self.db = db
+        self.queue = queue
+        self.events = events
+        self.writeback = writeback
+        self.model_gateway = model_gateway
+
+    def _policy_check(self, organization_id: str, project_id: str, frame_count: int) -> None:
+        with self.db.Session() as s:
+            policy = s.scalar(
+                select(ProjectPolicy).where(
+                    ProjectPolicy.organization_id == organization_id,
+                    ProjectPolicy.project_id == project_id,
+                )
+            )
+        if policy is not None and frame_count > policy.max_frames_per_run:
+            raise ValueError(
+                f"Requested range ({frame_count} frames) exceeds project policy limit ({policy.max_frames_per_run})"
+            )
+
+    def build_plan(
+        self,
+        *,
+        organization_id: str,
+        req: RunCreateRequest,
+        trace_id: str,
+    ) -> InterpretedPlan:
+        """Use the registered remote Planner LLM when available, else deterministic rules.
+
+        Text and confirmed voice commands pass through this exact same contract.
+        """
+        action = "track_selected_part" if req.selection is not None else "annotate_range"
+        if self.model_gateway is not None:
+            try:
+                res = self.model_gateway.chat_json(
+                    ModelRole.PLANNER_LLM,
+                    organization_id,
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Return one JSON object with keys action ('track_selected_part' or "
+                                "'annotate_range') and summary (short plain-language sentence). "
+                                "Never invent tools, task IDs, or write permissions."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Command: {req.command_text}\n"
+                                f"Frames: {req.frame_start}..{req.frame_end}\n"
+                                f"Classes: {req.classes}\nHas selection: {req.selection is not None}"
+                            ),
+                        },
+                    ],
+                    trace_id=trace_id,
+                )
+                chosen_action = res.data.get("action", action)
+                if chosen_action not in ("track_selected_part", "annotate_range"):
+                    raise ModelGatewayError(f"Disallowed planner action: {chosen_action!r}")
+                summary = str(res.data.get("summary") or f"{chosen_action} frames {req.frame_start}–{req.frame_end}")[:500]
+                return InterpretedPlan(
+                    action=chosen_action,
+                    task_id=req.task_id,
+                    job_id=req.job_id,
+                    frame_start=req.frame_start,
+                    frame_end=req.frame_end,
+                    classes=req.classes,
+                    summary=summary,
+                    steps=self._default_steps(chosen_action, req),
+                    model_id=res.model_id,
+                    model_version=res.model_version,
+                    provenance=res.provenance,
+                )
+            except ModelGatewayError:
+                pass  # Fall back honestly to deterministic rules, never claiming remote inference.
+
+        return InterpretedPlan(
+            action=action,
+            task_id=req.task_id,
+            job_id=req.job_id,
+            frame_start=req.frame_start,
+            frame_end=req.frame_end,
+            classes=req.classes,
+            summary=f"Run {action} on task {req.task_id}, job {req.job_id}, frames {req.frame_start}–{req.frame_end} (drafts require chunk approval).",
+            steps=self._default_steps(action, req),
+            model_id="deterministic-rules",
+            model_version="v1",
+            provenance="deterministic_rules",
+        )
+
+    @staticmethod
+    def _default_steps(action: str, req: RunCreateRequest) -> list[PlanStep]:
+        return [
+            PlanStep(tool="get_frame", describe=f"Stream frames {req.frame_start}–{req.frame_end}"),
+            PlanStep(tool="run_detector", describe="Generate candidate proposals"),
+            PlanStep(tool="verify_proposal", describe="Verify candidate quality and class"),
+            PlanStep(tool="track_sequence", describe=f"Track identities across {action}"),
+            PlanStep(tool="preview_chunk", describe="Pause each chunk for explicit human approval"),
+            PlanStep(tool="write_approved_chunk", describe="Write approved drafts only"),
+            PlanStep(tool="readback_write", describe="Verify stored CVAT annotations by readback"),
+        ]
+
+    def create_and_enqueue_run(
+        self,
+        principal: Principal,
+        req: RunCreateRequest,
+        *,
+        auto_confirm: bool = True,
+    ) -> dict[str, Any]:
+        enforce_project_scope(principal, principal.organization_id, req.project_id)
+        enforce_role(principal, Role.ANNOTATOR)
+        frame_count = req.frame_end - req.frame_start + 1
+        self._policy_check(principal.organization_id, req.project_id, frame_count)
+
+        # Idempotency check before creating a second run.
+        with self.db.Session() as s:
+            existing = s.scalar(
+                select(HostedRun).where(
+                    HostedRun.organization_id == principal.organization_id,
+                    HostedRun.idempotency_key == req.idempotency_key,
+                )
+            )
+            if existing is not None:
+                return self.get_run(principal, existing.id)
+
+        trace_id = uuid.uuid4().hex
+        plan = self.build_plan(organization_id=principal.organization_id, req=req, trace_id=trace_id)
+        needs_transcript_review = req.input_source == "voice_confirmed"
+        initial_state = (
+            RunState.QUEUED
+            if (auto_confirm and not needs_transcript_review)
+            else (RunState.TRANSCRIPT_REVIEW if needs_transcript_review else RunState.USER_CONFIRMATION)
+        )
+        source_digest = canonical_digest(
+            {
+                "org": principal.organization_id,
+                "project": req.project_id,
+                "task": req.task_id,
+                "job": req.job_id,
+                "frames": [req.frame_start, req.frame_end],
+                "selection": req.selection.model_dump() if req.selection else None,
+            }
+        )
+
+        with self.db.Session.begin() as s:
+            run = HostedRun(
+                organization_id=principal.organization_id,
+                project_id=req.project_id,
+                owner_user_id=principal.user_id,
+                task_id=req.task_id,
+                job_id=req.job_id,
+                frame_start=req.frame_start,
+                frame_end=req.frame_end,
+                chunk_frames=req.chunk_frames,
+                command_text=req.command_text,
+                input_source=req.input_source,
+                transcript_confirmed=(not needs_transcript_review),
+                selection_json=req.selection.model_dump() if req.selection else None,
+                plan_json=plan.model_dump(),
+                classes_json=req.classes,
+                context_source=req.context_source.value,
+                source_digest=source_digest,
+                status=initial_state.value,
+                idempotency_key=req.idempotency_key,
+                trace_id=trace_id,
+            )
+            s.add(run)
+            s.flush()
+            run_id = run.id
+            s.add(
+                AuditRecord(
+                    organization_id=principal.organization_id,
+                    actor=principal.user_id,
+                    action="create_run",
+                    target=f"run:{run_id}",
+                    result=initial_state.value,
+                    trace_id=trace_id,
+                    detail_json={"task_id": req.task_id, "job_id": req.job_id, "plan_provenance": plan.provenance},
+                )
+            )
+
+        self.events.append(
+            organization_id=principal.organization_id,
+            run_id=run_id,
+            event_type="run_created",
+            state=initial_state,
+            trace_id=trace_id,
+            payload={"plan": plan.model_dump(), "source_digest": source_digest},
+        )
+        if initial_state == RunState.QUEUED:
+            self.queue.enqueue(
+                INFERENCE_QUEUE,
+                f"run:{run_id}",
+                {"organization_id": principal.organization_id, "run_id": run_id, "trace_id": trace_id},
+            )
+        return self.get_run(principal, run_id)
+
+    def confirm_transcript(self, principal: Principal, run_id: str, corrected_text: str) -> dict[str, Any]:
+        with self.db.Session.begin() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            enforce_project_scope(principal, run.organization_id, run.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+            if RunState(run.status) != RunState.TRANSCRIPT_REVIEW:
+                raise ValueError(f"Run is in state {run.status}, not TRANSCRIPT_REVIEW")
+            run.command_text = corrected_text.strip()
+            run.transcript_confirmed = True
+            validate_transition(RunState.TRANSCRIPT_REVIEW, RunState.PLAN_GENERATION)
+            validate_transition(RunState.PLAN_GENERATION, RunState.PLAN_VALIDATION)
+            validate_transition(RunState.PLAN_VALIDATION, RunState.USER_CONFIRMATION)
+            run.status = RunState.USER_CONFIRMATION.value
+            trace_id = run.trace_id
+            org_id = run.organization_id
+        self.events.append(
+            organization_id=org_id,
+            run_id=run_id,
+            event_type="transcript_confirmed",
+            state=RunState.USER_CONFIRMATION,
+            trace_id=trace_id,
+            payload={"transcript": corrected_text.strip()},
+        )
+        return self.get_run(principal, run_id)
+
+    def confirm_plan(self, principal: Principal, run_id: str) -> dict[str, Any]:
+        with self.db.Session.begin() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            enforce_project_scope(principal, run.organization_id, run.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+            validate_transition(RunState(run.status), RunState.QUEUED)
+            run.status = RunState.QUEUED.value
+            trace_id = run.trace_id
+            org_id = run.organization_id
+        self.queue.enqueue(
+            INFERENCE_QUEUE,
+            f"run:{run_id}",
+            {"organization_id": org_id, "run_id": run_id, "trace_id": trace_id},
+        )
+        self.events.append(
+            organization_id=org_id,
+            run_id=run_id,
+            event_type="plan_confirmed",
+            state=RunState.QUEUED,
+            trace_id=trace_id,
+        )
+        return self.get_run(principal, run_id)
+
+    def cancel_run(self, principal: Principal, run_id: str) -> dict[str, Any]:
+        with self.db.Session.begin() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            enforce_project_scope(principal, run.organization_id, run.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+            run.cancel_requested = True
+            if run.status in (RunState.QUEUED.value, RunState.USER_CONFIRMATION.value, RunState.TRANSCRIPT_REVIEW.value, RunState.CHUNK_REVIEW.value):
+                run.status = RunState.CANCELLED.value
+            trace_id = run.trace_id
+            org_id = run.organization_id
+            cur = RunState(run.status)
+        self.events.append(
+            organization_id=org_id,
+            run_id=run_id,
+            event_type="cancel_requested",
+            state=cur,
+            trace_id=trace_id,
+        )
+        return self.get_run(principal, run_id)
+
+    def approve_chunk(
+        self,
+        principal: Principal,
+        run_id: str,
+        chunk_index: int,
+        approval: ChunkApprovalRequest,
+    ) -> dict[str, Any]:
+        with self.db.Session() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            enforce_project_scope(principal, run.organization_id, run.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+            org_id, proj_id, trace_id = run.organization_id, run.project_id, run.trace_id
+
+        receipt, readback = self.writeback.stage_and_write_chunk(
+            organization_id=org_id,
+            project_id=proj_id,
+            user_id=principal.user_id,
+            run_id=run_id,
+            chunk_index=chunk_index,
+            approval=approval,
+            trace_id=trace_id,
+        )
+        self._update_run_after_chunk_decision(org_id, run_id, trace_id, receipt)
+        return {
+            "write_receipt": receipt.model_dump(),
+            "readback": readback.model_dump() if readback else None,
+            "run": self.get_run(principal, run_id),
+        }
+
+    def reject_chunk(self, principal: Principal, run_id: str, chunk_index: int, reason: str) -> dict[str, Any]:
+        with self.db.Session.begin() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            enforce_project_scope(principal, run.organization_id, run.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+            chunk = s.scalar(
+                select(RunChunk).where(RunChunk.run_id == run_id, RunChunk.chunk_index == chunk_index)
+            )
+            if chunk is None:
+                raise LookupError("Chunk not found")
+            chunk.status = "rejected"
+            org_id, trace_id = run.organization_id, run.trace_id
+            s.add(
+                AuditRecord(
+                    organization_id=org_id,
+                    actor=principal.user_id,
+                    action="reject_chunk",
+                    target=f"run:{run_id}/chunk:{chunk_index}",
+                    result="rejected_zero_writes",
+                    trace_id=trace_id,
+                    detail_json={"reason": reason},
+                )
+            )
+        self._update_run_after_chunk_decision(org_id, run_id, trace_id, None)
+        self.events.append(
+            organization_id=org_id,
+            run_id=run_id,
+            event_type="chunk_rejected",
+            state=RunState(self.get_run(principal, run_id)["status"]),
+            trace_id=trace_id,
+            payload={"chunk_index": chunk_index, "reason": reason, "written": 0},
+        )
+        return self.get_run(principal, run_id)
+
+    def _update_run_after_chunk_decision(
+        self, org_id: str, run_id: str, trace_id: str, receipt: WriteReceipt | None
+    ) -> None:
+        with self.db.Session.begin() as s:
+            run = s.get(HostedRun, run_id)
+            chunks = list(s.scalars(select(RunChunk).where(RunChunk.run_id == run_id)).all())
+            states = {c.status for c in chunks}
+            if receipt is not None and receipt.state == "reconciliation_required":
+                run.status = RunState.RECONCILIATION_REQUIRED.value
+            elif receipt is not None and receipt.state == "conflict":
+                run.status = RunState.CONFLICT.value
+            elif states and states <= {"verified", "rejected"}:
+                run.status = RunState.COMPLETED.value if "verified" in states else RunState.PARTIAL.value
+            else:
+                run.status = RunState.CHUNK_REVIEW.value
+            final = RunState(run.status)
+        if receipt is not None:
+            self.events.append(
+                organization_id=org_id,
+                run_id=run_id,
+                event_type=f"write_{receipt.state}",
+                state=final,
+                trace_id=trace_id,
+                payload=receipt.model_dump(),
+            )
+
+    def undo_run(self, principal: Principal, run_id: str) -> UndoReceipt:
+        with self.db.Session() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            enforce_project_scope(principal, run.organization_id, run.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+            org_id, proj_id, trace_id = run.organization_id, run.project_id, run.trace_id
+        receipt = self.writeback.undo_verified_run(
+            organization_id=org_id,
+            project_id=proj_id,
+            user_id=principal.user_id,
+            run_id=run_id,
+            trace_id=trace_id,
+        )
+        self.events.append(
+            organization_id=org_id,
+            run_id=run_id,
+            event_type="undo_completed",
+            state=RunState(self.get_run(principal, run_id)["status"]),
+            trace_id=trace_id,
+            payload=receipt.model_dump(),
+        )
+        return receipt
+
+    def get_run(self, principal: Principal, run_id: str) -> dict[str, Any]:
+        with self.db.Session() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            enforce_project_scope(principal, run.organization_id, run.project_id)
+            chunks = list(
+                s.scalars(
+                    select(RunChunk)
+                    .where(RunChunk.run_id == run_id)
+                    .order_by(RunChunk.chunk_index.asc())
+                ).all()
+            )
+            chunk_list = []
+            for c in chunks:
+                props = list(
+                    s.scalars(
+                        select(ProposalRecord)
+                        .where(ProposalRecord.chunk_id == c.id)
+                        .order_by(ProposalRecord.frame.asc(), ProposalRecord.object_key.asc())
+                    ).all()
+                )
+                chunk_list.append(
+                    {
+                        "chunk_index": c.chunk_index,
+                        "frame_start": c.frame_start,
+                        "frame_end": c.frame_end,
+                        "status": c.status,
+                        "payload_digest": c.payload_digest,
+                        "base_revision": self.writeback.current_revision(run.task_id, c.frame_start, c.frame_end),
+                        "summary": c.summary_json or {},
+                        "proposals": [
+                            {
+                                "frame": p.frame,
+                                "label": p.label,
+                                "box": p.geometry_json,
+                                "score": p.score,
+                                "track_id": p.track_id,
+                                "decision": p.review_state,
+                                "model_id": p.model_id,
+                                "model_version": p.model_version,
+                                "provenance": p.provenance,
+                                "reasons": p.reasons_json or [],
+                            }
+                            for p in props
+                        ],
+                    }
+                )
+            return {
+                "run_id": run.id,
+                "organization_id": run.organization_id,
+                "project_id": run.project_id,
+                "owner_user_id": run.owner_user_id,
+                "task_id": run.task_id,
+                "job_id": run.job_id,
+                "frame_start": run.frame_start,
+                "frame_end": run.frame_end,
+                "chunk_frames": run.chunk_frames,
+                "command_text": run.command_text,
+                "input_source": run.input_source,
+                "transcript_confirmed": run.transcript_confirmed,
+                "context_source": run.context_source,
+                "source_digest": run.source_digest,
+                "status": run.status,
+                "cancel_requested": run.cancel_requested,
+                "trace_id": run.trace_id,
+                "checkpoint_frame": run.checkpoint_frame,
+                "plan": run.plan_json,
+                "summary": run.summary_json or {},
+                "error": run.error,
+                "chunks": chunk_list,
+                "base_revision": self.writeback.current_revision(run.task_id, run.frame_start, run.frame_end)
+                if chunk_list
+                else "",
+            }
