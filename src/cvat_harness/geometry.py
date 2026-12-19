@@ -91,3 +91,147 @@ def outline_mask(image: np.ndarray, mask: np.ndarray, color=(255, 255, 0)) -> np
     out = image.copy()
     out[edge] = color
     return out
+
+
+def encode_mask_rle(mask: np.ndarray, *, max_runs: int = 200_000) -> dict:
+    """Lossless row-major background-first RLE encoding for a boolean 2D mask."""
+    m = np.asarray(mask, dtype=bool)
+    if m.ndim != 2:
+        raise ValueError("Mask must be a 2D array")
+    h, w = m.shape
+    flat = m.reshape(-1)
+    if flat.size == 0:
+        raise ValueError("Empty image shape")
+    transitions = np.flatnonzero(flat[1:] != flat[:-1]) + 1
+    if len(transitions) >= max_runs:
+        raise ValueError("Mask exceeds RLE run budget")
+    counts = np.diff(np.r_[0, transitions, flat.size]).tolist()
+    if flat[0]:
+        counts.insert(0, 0)
+    return {"size": [int(h), int(w)], "counts": counts, "encoding": "row-major-background-first-v1"}
+
+
+def decode_mask_rle(rle: dict) -> np.ndarray:
+    """Decode a row-major background-first RLE dict back into a boolean 2D mask."""
+    if rle.get("encoding") != "row-major-background-first-v1":
+        raise ValueError(f"Unsupported RLE encoding: {rle.get('encoding')!r}")
+    h, w = rle["size"]
+    counts = rle["counts"]
+    if h <= 0 or w <= 0 or any(int(c) < 0 for c in counts) or sum(counts) != h * w:
+        raise ValueError("Invalid RLE dimensions or run counts")
+    flat = np.zeros(h * w, dtype=bool)
+    pos = 0
+    val = False
+    for c in counts:
+        n = int(c)
+        if val and n > 0:
+            flat[pos : pos + n] = True
+        pos += n
+        val = not val
+    return flat.reshape((h, w))
+
+
+def _moore_boundary(component: np.ndarray) -> list[list[int]]:
+    """Trace an ordered outer boundary of a single 2D boolean component (pure NumPy)."""
+    ys, xs = np.where(component)
+    if xs.size == 0:
+        return []
+    # Find lexicographically smallest pixel (top-most, then left-most).
+    start_idx = int(np.lexsort((xs, ys))[0])
+    sy, sx = int(ys[start_idx]), int(xs[start_idx])
+    h, w = component.shape
+    # Clockwise 8-neighborhood offsets starting from West (entry from empty left pixel).
+    dirs = [(0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1)]
+    pts: list[list[int]] = [[sx, sy]]
+    cy, cx = sy, sx
+    backtrack_idx = 0
+    max_steps = int(component.sum()) * 4 + 16
+    for _ in range(max_steps):
+        found = False
+        for offset in range(1, 9):
+            d_idx = (backtrack_idx + offset) % 8
+            dy, dx = dirs[d_idx]
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and component[ny, nx]:
+                if (ny, nx) == (sy, sx) and len(pts) >= 3:
+                    return pts
+                pts.append([nx, ny])
+                cy, cx = ny, nx
+                backtrack_idx = (d_idx + 4) % 8
+                found = True
+                break
+        if not found:
+            break
+    return pts
+
+
+def _rdp_simplify(points: list[list[int]], epsilon: float) -> list[list[int]]:
+    """Ramer-Douglas-Peucker polyline simplification keeping >=3 vertices."""
+    if len(points) <= 4 or epsilon <= 0:
+        return points
+    pts = np.asarray(points, dtype=np.float64)
+    start, end = pts[0], pts[-1]
+    vec = end - start
+    norm = float(np.hypot(vec[0], vec[1]))
+    if norm < 1e-9:
+        dists = np.hypot(pts[:, 0] - start[0], pts[:, 1] - start[1])
+    else:
+        dists = np.abs(vec[0] * (start[1] - pts[:, 1]) - (start[0] - pts[:, 0]) * vec[1]) / norm
+    idx = int(np.argmax(dists))
+    if dists[idx] > epsilon:
+        left = _rdp_simplify(points[: idx + 1], epsilon)
+        right = _rdp_simplify(points[idx:], epsilon)
+        return left[:-1] + right
+    return [points[0], points[-1]]
+
+
+def mask_to_polygon(mask: np.ndarray, *, min_iou: float = 0.98) -> tuple[list[list[int]] | None, float | None]:
+    """Extract a fidelity-checked polygon only when mask is single & hole-free.
+
+    Masks with multiple disconnected regions or interior holes ALWAYS return (None, None)
+    so details are never silently dropped — callers fall back to lossless RLE.
+    """
+    from PIL import Image, ImageDraw
+
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        return None, None
+    _, n_components = ndi.label(m)
+    if n_components != 1:
+        return None, None
+    filled = ndi.binary_fill_holes(m)
+    if not np.array_equal(filled, m):
+        return None, None  # Interior holes present — retain lossless RLE instead.
+
+    contour = _moore_boundary(m)
+    if len(contour) < 3:
+        return None, None
+    simplified = _rdp_simplify(contour, epsilon=0.6)
+    if len(simplified) < 3 or len(simplified) > 4096:
+        simplified = contour[:4096]
+
+    h, w = m.shape
+    canvas = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(canvas)
+    draw.polygon([(int(x), int(y)) for x, y in simplified], fill=1, outline=1)
+    raster = np.asarray(canvas, dtype=bool)
+    iou = mask_iou(m, raster)
+    if iou < min_iou:
+        return None, round(iou, 6)
+    return simplified, round(iou, 6)
+
+
+def mask_geometry(mask: np.ndarray) -> dict:
+    """Derive tight bbox, lossless RLE, and optional hole-free polygon from one mask."""
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        raise ValueError("Cannot derive geometry from an empty mask")
+    box = list(box_from_mask(m))
+    rle = encode_mask_rle(m)
+    polygon, poly_iou = mask_to_polygon(m)
+    return {
+        "bbox_xyxy": box,
+        "mask": rle,
+        "polygon": polygon,
+        "polygon_raster_iou": poly_iou,
+    }

@@ -36,7 +36,9 @@ def test_state_machine_allows_valid_and_rejects_illegal_transitions():
 
 
 def test_closed_tool_registry_blocks_unknown_tools():
-    assert len(CLOSED_TOOL_REGISTRY) == 19
+    assert len(CLOSED_TOOL_REGISTRY) == 24
+    for required in ("encode_mask", "mask_to_bbox", "mask_to_polygon", "inspect_concept_track.v1", "track_selected_object.v1"):
+        assert required in CLOSED_TOOL_REGISTRY
     assert validate_tool_name("write_approved_chunk").requires_approval is True
     assert validate_tool_name("undo_verified_run").requires_approval is True
     with pytest.raises(ValueError, match="closed tool registry"):

@@ -82,6 +82,12 @@ class Role(str, enum.Enum):
     ADMIN = "admin"
 
 
+class ExecutionMode(str, enum.Enum):
+    MODE_A_NO_VLM = "mode_a_no_vlm"
+    MODE_B_LLM_ASSISTED = "mode_b_llm_assisted"
+    MODE_C_MULTIMODAL = "mode_c_multimodal"
+
+
 class ContextSource(str, enum.Enum):
     API_CONFIRMED = "api_confirmed"
     USER_SELECTED = "user_selected"
@@ -127,6 +133,11 @@ CLOSED_TOOL_REGISTRY: dict[str, ToolSpec] = {
         ToolSpec(name="run_segmenter", category=ToolCategory.COMPUTE, description="Propose masks for a frame/chunk."),
         ToolSpec(name="verify_proposal", category=ToolCategory.COMPUTE, description="Verify candidate quality and class."),
         ToolSpec(name="track_sequence", category=ToolCategory.COMPUTE, description="Associate detections across frames/chunks."),
+        ToolSpec(name="inspect_concept_track.v1", category=ToolCategory.COMPUTE, description="Segment and track an approved concept without VLM."),
+        ToolSpec(name="track_selected_object.v1", category=ToolCategory.COMPUTE, description="Track a user-selected object across frames."),
+        ToolSpec(name="mask_to_bbox", category=ToolCategory.COMPUTE, description="Compute tight xyxy box from a binary mask."),
+        ToolSpec(name="mask_to_polygon", category=ToolCategory.COMPUTE, description="Extract fidelity-checked polygon if mask is single and hole-free."),
+        ToolSpec(name="encode_mask", category=ToolCategory.COMPUTE, description="Encode a binary mask as lossless row-major RLE."),
         ToolSpec(name="get_project_guidelines", category=ToolCategory.READ, description="Load approved project guidelines."),
         ToolSpec(name="preview_chunk", category=ToolCategory.READ, description="Return chunk summary and geometry for review."),
         ToolSpec(name="approve_chunk", category=ToolCategory.APPROVE, description="Explicitly approve a chunk for write.", requires_approval=True),
@@ -229,6 +240,7 @@ class RunCreateRequest(StrictModel):
     selection: Optional[SelectionBox] = None
     classes: list[str] = Field(default_factory=list)
     chunk_frames: int = Field(default=300, ge=1, le=1000)
+    execution_mode: ExecutionMode = ExecutionMode.MODE_B_LLM_ASSISTED
     idempotency_key: str = Field(min_length=8, max_length=128)
     context_source: ContextSource = ContextSource.USER_SELECTED
 
