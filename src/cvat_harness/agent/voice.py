@@ -49,11 +49,9 @@ class VoiceInput:
             self._captured_samples = 0
             self._started_at = time.monotonic()
 
-            def callback(indata, _frames, _time_info, status):
-                if status:
-                # Ignore device status flags without exposing device-specific metadata.
-                pass
-            with self._lock:
+            def callback(indata, _frames, _time_info, _status):
+                # Device status flags are intentionally not exposed to the transcript.
+                with self._lock:
                     if self._stream is not None:
                         remaining = max(int(self.max_seconds * self.sr) - self._captured_samples, 0)
                         if remaining:
