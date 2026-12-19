@@ -43,7 +43,7 @@ The diagram is a logical view; the local runner path can be configured so source
 | Purpose | AWS choice | Notes |
 |---|---|---|
 | API/control plane | ECS Fargate | Stateless containers; no GPU dependencies |
-| Durable jobs | SQS Standard + DLQ | Idempotency and checkpoints remain in Postgres |
+| Durable jobs | SQS FIFO + DLQ | Idempotency and checkpoints remain in Postgres |
 | Database | RDS PostgreSQL | Tenant isolation, RLS, PITR and backups |
 | Media and evidence | S3 | Versioned objects, KMS, lifecycle rules |
 | GPU inference | ECS on EC2 GPU capacity provider | GPU task placement; not Fargate |
@@ -53,7 +53,7 @@ The diagram is a logical view; the local runner path can be configured so source
 | Cache | ElastiCache Redis if needed | Not source of truth for durable run state |
 | IaC | Terraform | Environment-specific configuration and budget guardrails |
 
-ECS supports GPU-backed tasks on EC2 container instances and GPU-optimized AMIs. Start with a single small pilot capacity provider; size the instance only after measuring SAM 3.1 peak VRAM and video throughput. [AWS ECS GPU docs](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
+ECS supports GPU-backed tasks on EC2 container instances and GPU-optimized AMIs. Start with a single small pilot capacity provider; size the instance only after measuring SAM 3.1 peak VRAM and video throughput. The first worker entry point can consume either SQS FIFO in AWS or Redis in local/on-prem deployments. [AWS ECS GPU docs](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs-gpu.html)
 
 ## Container profiles
 
