@@ -204,16 +204,33 @@ class VoiceGateway:
             audios = self._field(response, "audios", [])
             if not isinstance(audios, (list, tuple)) or not audios:
                 raise VoiceGatewayError("Speech provider returned no audio")
+            encoded_audio = str(audios[0])
+            if not encoded_audio or len(encoded_audio) > 6_666_668:
+                raise VoiceGatewayError("Speech provider returned oversized audio encoding")
             try:
-                audio_bytes = base64.b64decode(str(audios[0]), validate=True)
+                audio_bytes = base64.b64decode(encoded_audio, validate=True)
             except (ValueError, binascii.Error):
                 raise VoiceGatewayError("Speech provider returned invalid audio encoding") from None
         except VoiceGatewayError:
             raise
         except Exception as exc:
             raise VoiceGatewayError(f"Speech synthesis request failed ({type(exc).__name__})") from None
-        if not audio_bytes or len(audio_bytes) > 5_000_000 or not audio_bytes.startswith(b"RIFF"):
-            raise VoiceGatewayError("Speech provider returned invalid or oversized WAV audio")
+        if not audio_bytes or len(audio_bytes) > 5_000_000:
+            raise VoiceGatewayError("Speech provider returned empty or oversized WAV audio")
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
+                if (
+                    wav.getnchannels() not in (1, 2)
+                    or wav.getsampwidth() != 2
+                    or not 8000 <= wav.getframerate() <= 48000
+                    or wav.getnframes() <= 0
+                    or wav.getnframes() / float(wav.getframerate()) > 30.0
+                ):
+                    raise VoiceGatewayError("Speech provider returned unsupported WAV audio")
+        except VoiceGatewayError:
+            raise
+        except (wave.Error, EOFError, OSError):
+            raise VoiceGatewayError("Speech provider returned malformed WAV audio") from None
         return (
             audio_bytes,
             artifact.model_id,
