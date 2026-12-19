@@ -182,6 +182,10 @@ class Orchestrator:
         # Deterministic fallback is deliberately limited to clear English commands.
         # Do not pretend that keyword matching understands a mixed-language instruction.
         command = req.command_text.casefold()
+        if re.search(r"\b(segment|segmentation|mask|polygon|contour)\b", command):
+            raise ValueError(
+                "This run path does not yet execute segmentation or mask writeback; no run was queued."
+            )
         if any(ord(char) > 127 for char in command) or re.search(
             r"\b(karo|karna|kar|sab|sabhi|poore|wala|wali|ko|se|tak|mein)\b",
             command,
@@ -210,6 +214,12 @@ class Orchestrator:
             chosen_start, chosen_end = job_bounds
         if job_bounds is not None and (chosen_start < job_bounds[0] or chosen_end > job_bounds[1]):
             raise ValueError("Requested frame range is outside the authorized CVAT job")
+        if job_bounds is None and (
+            chosen_start < req.frame_start or chosen_end > req.frame_end
+        ):
+            raise ValueError(
+                "Cannot expand the selected range because authorized CVAT job bounds are unavailable"
+            )
         if chosen_end < chosen_start:
             raise ValueError("Requested frame range is invalid")
         fallback_req = req.model_copy(update={"frame_start": chosen_start, "frame_end": chosen_end})
