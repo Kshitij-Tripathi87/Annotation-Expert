@@ -24,7 +24,7 @@ from .selection import CalibratedCanvas, screen_rect_to_image_box
 class HostedHudController(QObject):
     """Drives ``Hud`` and click-through ``Overlay`` strictly from hosted server state."""
 
-    state_changed = Signal(str)
+    state_changed = Signal(str)\n    voice_ready = Signal(str)\n    voice_error = Signal(str)
 
     def __init__(self, client: HostedApiClient, hud: Any, overlay: Any, voice: Any = None):
         super().__init__()
@@ -45,7 +45,7 @@ class HostedHudController(QObject):
         hud.chunk_answered.connect(self._on_chunk_decision)
         hud.stop_clicked.connect(self.stop_run)
         hud.undo_clicked.connect(self.undo_run)
-        hud.mic_clicked.connect(self._on_mic)
+        hud.mic_pressed.connect(self._start_ptt)\n        hud.mic_released.connect(self._stop_ptt)\n        self.voice_ready.connect(self._on_voice_ready)\n        self.voice_error.connect(self._on_voice_error)\n        self._ptt_active = False
         if voice is None and hasattr(hud, "btn_mic"):
             hud.btn_mic.setEnabled(False)
             hud.btn_mic.setToolTip("Voice not configured on this workstation")
@@ -314,17 +314,47 @@ class HostedHudController(QObject):
         )
         return receipt
 
-    def _on_mic(self) -> None:
+    def _start_ptt(self) -> None:
+        """Start microphone capture only while the annotator holds the HUD control."""
         if self.voice is None:
-            self.hud.set_status("Push-to-talk unavailable (voice not configured).")
+            self.hud.set_status("Push-to-talk is not configured.")
             return
-        self.hud.set_status("Listening…")
+        if self._ptt_active:
+            return
         try:
-            text = self.voice.listen()
+            self.voice.start_recording()
+            self._ptt_active = True
+            self.hud.btn_mic.setText("Listening…")
+            self.hud.set_status("Listening locally. Release to review the transcript.")
         except Exception as exc:
-            self.hud.set_status(f"Microphone error: {exc}")
+            self.hud.set_status(f"Microphone unavailable: {exc}")
+
+    def _stop_ptt(self) -> None:
+        if self.voice is None or not self._ptt_active:
             return
-        if text and text.strip():
-            self.submit_command(text.strip(), input_source="voice_confirmed")
-        else:
-            self.hud.set_status("No speech detected.")
+        self._ptt_active = False
+        self.hud.btn_mic.setText("Hold to speak")
+        self.hud.set_status("Transcribing locally…")
+        import threading
+
+        def transcribe():
+            try:
+                transcript = self.voice.stop_recording()
+                self.voice_ready.emit(transcript or "")
+            except Exception as exc:
+                self.voice_error.emit(str(exc))
+
+        threading.Thread(target=transcribe, name="pvh-voice-transcription", daemon=True).start()
+
+    def _on_voice_ready(self, transcript: str) -> None:
+        if not transcript.strip():
+            self.hud.set_status("No speech detected. Hold to speak and try again.")
+            return
+        # Voice-originated commands always enter the server's transcript-review
+        # state; no plan or tool call runs before the user confirms the text.
+        self.submit_command(transcript.strip(), input_source="voice_confirmed")
+
+    def _on_voice_error(self, message: str) -> None:
+        self.hud.set_status(f"Voice input failed: {message}")
+        if hasattr(self.hud, "btn_mic"):
+            self.hud.btn_mic.setText("Hold to speak")
