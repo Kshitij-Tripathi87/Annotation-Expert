@@ -20,6 +20,7 @@ from ..server.secrets import EnvSecretProvider
 from ..backends.sam3_1 import CheckpointRef, Sam3Backend, Sam3BackendConfig
 from .inference_worker import InferenceWorker
 from .vision_runtime import Sam3MaskProposer, VisionModelIdentity
+from .policy import WorkerPolicy
 
 
 def _required_env(name: str) -> str:
@@ -41,6 +42,10 @@ def _build_worker() -> InferenceWorker:
         manifest_path=_required_env("PVH_RUNTIME_BUNDLE_MANIFEST"),
         trusted_public_key_b64=_required_env("PVH_RUNTIME_BUNDLE_PUBLIC_KEY"),
     )
+    AgentCatalog().verify_bundle_catalog(
+        runtime_bundle.resolve_file(kind="agent_catalog").path
+    )
+    policy = WorkerPolicy.from_verified_bundle(runtime_bundle)
     model = runtime_bundle.resolve_model(
         role="segmenter",
         model_id=os.environ.get("PVH_SAM3_IMAGE_MODEL_ID") or None,
@@ -49,6 +54,7 @@ def _build_worker() -> InferenceWorker:
         raise RuntimeError(
             f"Signed model {model.model_id}:{model.model_version} is not an approved SAM image backend"
         )
+    policy.validate_model(str(model.model_id))
     checkpoint_path = str(model.path)
     checkpoint_sha = model.sha256
     model_id = str(model.model_id)
@@ -91,6 +97,7 @@ def _build_worker() -> InferenceWorker:
     proposer = Sam3MaskProposer(
         backend,
         VisionModelIdentity(model_id=model_id, version=model_version),
+        max_proposals_per_frame=policy.max_proposals_per_frame,
     )
     # The verified runtime manifest must carry the agent and policy bundle in addition
     # to the model weights. Their digests are retained for worker health/audit telemetry.
@@ -104,6 +111,7 @@ def _build_worker() -> InferenceWorker:
         adapter=None,
         propose_fn=proposer,
         adapter_resolver=connections.get_adapter,
+        run_guard=policy.validate_run,
     )
 
 
