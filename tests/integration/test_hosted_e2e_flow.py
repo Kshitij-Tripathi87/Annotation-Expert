@@ -49,7 +49,10 @@ def _planner_transport() -> httpx.MockTransport:
                             "content": json.dumps(
                                 {
                                     "action": "track_selected_part",
-                                    "summary": "Track the selected part across frames 0-5 (drafts require review).",
+                                    "summary": "Track the selected part across the current frame range (drafts require review).",
+                                    "scope_kind": "current_context",
+                                    "frame_start": None,
+                                    "frame_end": None,
                                 }
                             )
                         }
@@ -151,8 +154,8 @@ def test_hosted_e2e_voice_stream_approve_readback_human_edit_safe_undo(tmp_path:
     body = r.json()
     run_id = body["run_id"]
     assert body["status"] == "TRANSCRIPT_REVIEW"
-    assert body["plan"]["provenance"] == "real_remote"
-    assert body["plan"]["model_id"] == "test-llm"
+    assert body["plan"]["provenance"] == "deterministic_rules"
+    assert body["plan"]["model_id"] == "awaiting-transcript-confirmation"
 
     # Idempotent retry returns same run_id
     r_dup = client.post("/v1/runs", headers=h, json=req.model_dump(mode="json"))
