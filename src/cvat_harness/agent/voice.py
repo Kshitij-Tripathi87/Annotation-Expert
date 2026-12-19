@@ -57,12 +57,15 @@ class VoiceInput:
                 blocksize=0, callback=callback,
             )
             self._stream = stream
-            try:
-                stream.start()
-            except Exception:
+        # Start outside the lock: some audio backends can invoke the callback
+        # immediately from start(), and the callback also takes this lock.
+        try:
+            stream.start()
+        except Exception:
+            with self._lock:
                 self._stream = None
                 self._chunks = []
-                raise
+            raise
 
     def stop_recording(self) -> str:
         """Stop capture, enforce the duration cap, and return a transcript."""
