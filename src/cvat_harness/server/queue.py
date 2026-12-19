@@ -1,6 +1,6 @@
 """Queue abstraction with leases, fencing tokens, and idempotent enqueueing.
 
-PostgreSQL remains the durable source of truth; Redis is only the transport/coordination queue.
+PostgreSQL remains the durable source of truth; Redis and SQS are transport/coordination queues.
 """
 from __future__ import annotations
 
@@ -342,8 +342,9 @@ class SqsWorkQueue:
         ).hexdigest()
         tenant_scope = str(payload.get("organization_id") or "")
         project_scope = str(payload.get("project_id") or "")
+        task_scope = str(payload.get("task_id") or "")
         group_seed = (
-            f"{queue_name}:{tenant_scope}:{project_scope}"
+            f"{queue_name}:{tenant_scope}:{project_scope}:{task_scope}"
             if tenant_scope and project_scope
             else f"{queue_name}:{idempotency_key}"
         )
