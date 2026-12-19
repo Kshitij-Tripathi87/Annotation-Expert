@@ -217,6 +217,10 @@ class InterpretedPlan(StrictModel):
     def _range_ok(self) -> InterpretedPlan:
         if self.frame_end < self.frame_start:
             raise ValueError("frame_end must be >= frame_start")
+        if self.input_source == "typed" and (
+            self.voice_language_code is not None or self.voice_language_probability is not None
+        ):
+            raise ValueError("Voice metadata is only valid for voice-originated requests")
         return self
 
 
@@ -228,6 +232,8 @@ class RunCreateRequest(StrictModel):
     frame_end: int = Field(ge=0)
     command_text: str = Field(min_length=1, max_length=500)
     input_source: Literal["typed", "voice_confirmed"] = "typed"
+    voice_language_code: Optional[str] = Field(default=None, min_length=2, max_length=16)
+    voice_language_probability: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     selection: Optional[SelectionBox] = None
     classes: list[str] = Field(default_factory=list)
     chunk_frames: int = Field(default=300, ge=1, le=1000)
