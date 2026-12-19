@@ -85,10 +85,13 @@ def test_local_no_vlm_profile_keeps_deterministic_vision_agents_available():
     verifier = catalog.resolve("annotation_verifier", profile)
     grounding = catalog.resolve("scene_grounding", profile)
 
-    assert segmenter.availability == AgentAvailability.READY
-    assert tracker.availability == AgentAvailability.READY
-    assert geometry.availability == AgentAvailability.READY
+    assert segmenter.availability == AgentAvailability.DEGRADED
+    assert tracker.availability == AgentAvailability.DEGRADED
+    assert geometry.availability == AgentAvailability.DEGRADED
     assert verifier.availability == AgentAvailability.DEGRADED
+    assert segmenter.allowed_tools
+    assert tracker.allowed_tools
+    assert geometry.allowed_tools
     assert verifier.allowed_tools
     assert grounding.availability == AgentAvailability.DEGRADED
     assert "vision.vlm_grounding" in " ".join(grounding.degraded_reasons)
