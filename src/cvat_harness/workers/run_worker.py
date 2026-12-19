@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from ..server.connection_factory import ConnectionFactory
+from ..server.bundles import verify_runtime_bundle
 from ..server.db import SaaSDatabase
 from ..server.events import EventLog
 from ..server.queue import RedisWorkQueue
@@ -35,10 +36,23 @@ def _build_worker() -> InferenceWorker:
     if not workspace.is_dir():
         raise RuntimeError(f"Worker workspace does not exist: {workspace}")
 
-    checkpoint_path = _required_env("PVH_SAM3_IMAGE_CHECKPOINT")
-    checkpoint_sha = _required_env("PVH_SAM3_IMAGE_SHA256").lower()
-    model_id = _required_env("PVH_SAM3_IMAGE_MODEL_ID")
-    model_version = _required_env("PVH_SAM3_IMAGE_MODEL_VERSION")
+    runtime_bundle = verify_runtime_bundle(
+        root=_required_env("PVH_RUNTIME_BUNDLE_ROOT"),
+        manifest_path=_required_env("PVH_RUNTIME_BUNDLE_MANIFEST"),
+        trusted_public_key_b64=_required_env("PVH_RUNTIME_BUNDLE_PUBLIC_KEY"),
+    )
+    model = runtime_bundle.resolve_model(
+        role="segmenter",
+        model_id=os.environ.get("PVH_SAM3_IMAGE_MODEL_ID") or None,
+    )
+    if model.architecture not in {"sam3_image", "sam3.1_image"}:
+        raise RuntimeError(
+            f"Signed model {model.model_id}:{model.model_version} is not an approved SAM image backend"
+        )
+    checkpoint_path = str(model.path)
+    checkpoint_sha = model.sha256
+    model_id = str(model.model_id)
+    model_version = str(model.model_version)
     device = os.environ.get("PVH_SAM3_DEVICE", "cuda").strip() or "cuda"
 
     if device.startswith("cuda"):
@@ -78,6 +92,11 @@ def _build_worker() -> InferenceWorker:
         backend,
         VisionModelIdentity(model_id=model_id, version=model_version),
     )
+    # The verified runtime manifest must carry the agent and policy bundle in addition
+    # to the model weights. Their digests are retained for worker health/audit telemetry.
+    proposer.runtime_bundle_id = runtime_bundle.bundle_id
+    proposer.runtime_bundle_version = runtime_bundle.version
+    proposer.runtime_bundle_manifest_sha256 = runtime_bundle.manifest_sha256
     return InferenceWorker(
         db,
         queue,
