@@ -13,7 +13,7 @@ Safety invariants:
 from __future__ import annotations
 
 import datetime as dt
-from typing import Any
+from typing import Any, Callable
 
 from .contracts import (
     ChunkApprovalRequest,
@@ -85,14 +85,40 @@ class WriteConflictError(RuntimeError):
 class WritebackService:
     """Authoritative mutation service mediating every CVAT write, readback, and undo."""
 
-    def __init__(self, db: SaaSDatabase, adapter: Any):
+    def __init__(
+        self,
+        db: SaaSDatabase,
+        adapter: Any | None = None,
+        *,
+        adapter_resolver: Callable[[str, str], Any] | None = None,
+    ):
+        if (adapter is None) == (adapter_resolver is None):
+            raise ValueError("provide exactly one of adapter or adapter_resolver")
         self.db = db
         self.adapter = adapter
+        self.adapter_resolver = adapter_resolver
 
-    def current_revision(self, task_id: int, frame_start: int, frame_end: int) -> str:
+    def _adapter_for(self, organization_id: str, project_id: str) -> Any:
+        adapter = (
+            self.adapter_resolver(organization_id, project_id)
+            if self.adapter_resolver is not None
+            else self.adapter
+        )
+        if adapter is None:
+            raise WriteConflictError("No CVAT adapter is configured for the authorized project")
+        return adapter
+
+    @staticmethod
+    def current_revision(
+        task_id: int,
+        frame_start: int,
+        frame_end: int,
+        *,
+        adapter: Any,
+    ) -> str:
         by_frame: dict[int, list[dict[str, Any]]] = {}
         for fi in range(frame_start, frame_end + 1):
-            by_frame[fi] = self.adapter.read_annotations(task_id, fi)
+            by_frame[fi] = adapter.read_annotations(task_id, fi)
         return compute_revision_digest(by_frame)
 
     def _chunk_payload_shapes(self, chunk: RunChunk, proposals: list[ProposalRecord]) -> list[dict[str, Any]]:
@@ -173,7 +199,83 @@ class WritebackService:
                 raise WriteConflictError("Approval payload digest does not match staged chunk proposals")
 
             # Check live CVAT revision before recording approval/intent.
-            live_rev = self.current_revision(run.task_id, chunk.frame_start, chunk.frame_end)
+            task_id = run.task_id
+            frame_start, frame_end = chunk.frame_start, chunk.frame_end
+            chunk_id = chunk.id
+        adapter = self._adapter_for(organization_id, project_id)
+        live_rev = self.current_revision(
+            task_id, frame_start, frame_end, adapter=adapter
+        )
+        with self.db.Session.begin() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None or run.organization_id != organization_id or run.project_id != project_id:
+                raise WriteConflictError("Run scope changed before write intent")
+            chunk = (
+                s.query(RunChunk)
+                .filter(RunChunk.run_id == run_id, RunChunk.chunk_index == chunk_index)
+                .one_or_none()
+            )
+            if chunk is None or chunk.id != chunk_id:
+                raise WriteConflictError("Chunk changed before write intent")
+            proposals = (
+                s.query(ProposalRecord)
+                .filter(ProposalRecord.chunk_id == chunk.id)
+                .order_by(ProposalRecord.frame, ProposalRecord.object_key)
+                .all()
+            )
+            shapes = self._chunk_payload_shapes(chunk, proposals)
+            actual_payload_digest = canonical_digest(shapes)
+            if approval.payload_digest != actual_payload_digest:
+                raise WriteConflictError("Approval payload changed before write intent")
+            if approval.base_revision != live_rev:
+                raise WriteConflictError("Stale CVAT revision; annotations changed since preview")
+            expires_at = now + dt.timedelta(seconds=approval.ttl_seconds)
+            if expires_at <= now:
+                raise WriteConflictError("Approval expired")
+            replayed = (
+                s.query(ApprovalRecord)
+                .filter(ApprovalRecord.organization_id == organization_id, ApprovalRecord.nonce == approval.nonce)
+                .one_or_none()
+            )
+            if replayed is not None:
+                raise WriteConflictError("Approval nonce has already been used")
+            app_rec = ApprovalRecord(
+                organization_id=organization_id,
+                project_id=project_id,
+                run_id=run_id,
+                chunk_id=chunk.id,
+                user_id=user_id,
+                payload_digest=actual_payload_digest,
+                base_revision=live_rev,
+                nonce=approval.nonce,
+                expires_at=expires_at,
+                consumed=True,
+            )
+            s.add(app_rec)
+            intent_digest = canonical_digest(
+                {
+                    "run_id": run_id,
+                    "chunk_id": chunk.id,
+                    "payload_digest": actual_payload_digest,
+                    "before_revision": live_rev,
+                    "nonce": approval.nonce,
+                }
+            )
+            mutation = MutationRecord(
+                organization_id=organization_id,
+                project_id=project_id,
+                run_id=run_id,
+                chunk_id=chunk.id,
+                intent_digest=intent_digest,
+                before_revision=live_rev,
+                state="intent_recorded",
+            )
+            s.add(mutation)
+            s.flush()
+            mutation_id = mutation.id
+            task_id = run.task_id
+            frame_start, frame_end = chunk.frame_start, chunk.frame_end
+            chunk_id = chunk.id
             if approval.base_revision != live_rev:
                 raise WriteConflictError("Stale CVAT revision; annotations changed since preview")
 
@@ -223,7 +325,7 @@ class WritebackService:
 
         # Execute network mutation outside DB lock so intent survives crashes/timeouts.
         try:
-            created = self.adapter.create_draft_shapes(task_id, shapes)
+            created = adapter.create_draft_shapes(task_id, shapes)
         except TimeoutError as exc:
             return self._mark_reconciliation_required(
                 organization_id, mutation_id, run_id, chunk_index, intent_digest, live_rev,
@@ -241,7 +343,10 @@ class WritebackService:
                 "id": int(item["id"]),
                 "frame": int(item["frame"]),
                 "label": item["label"],
-                "box": [int(v) for v in item["box"]],
+                "type": str(item.get("type", "rectangle")),
+                "points": [int(v) if str(item.get("type", "rectangle")) == "mask" else round(float(v), 2)
+                           for v in item.get("points", item.get("box", []))],
+                "box": [int(v) for v in item.get("box", [])],
                 "attributes": item["attributes"],
                 "content_digest": shape_content_digest(item),
             }
@@ -249,7 +354,9 @@ class WritebackService:
         ]
 
         # Independent server-side readback verification.
-        readback = self._readback(task_id, frame_start, frame_end, mutation_id, written_records)
+        readback = self._readback(
+            adapter, task_id, frame_start, frame_end, mutation_id, written_records
+        )
         final_state = "verified" if readback.matched else "conflict"
 
         with self.db.Session.begin() as s:
@@ -328,6 +435,7 @@ class WritebackService:
 
     def _readback(
         self,
+        adapter: Any,
         task_id: int,
         frame_start: int,
         frame_end: int,
@@ -337,7 +445,7 @@ class WritebackService:
         by_frame: dict[int, list[dict[str, Any]]] = {}
         actual_by_id: dict[int, dict[str, Any]] = {}
         for fi in range(frame_start, frame_end + 1):
-            rows = self.adapter.read_annotations(task_id, fi)
+            rows = adapter.read_annotations(task_id, fi)
             by_frame[fi] = rows
             for row in rows:
                 if row.get("id") is not None:
@@ -394,13 +502,14 @@ class WritebackService:
             for m in mutations:
                 tracked_shapes.extend(m.written_shapes_json or [])
 
+        adapter = self._adapter_for(organization_id, project_id)
         if not tracked_shapes:
             return UndoReceipt(run_id=run_id, verified=True, state="verified", detail="No agent writes to undo")
 
         frames_touched = sorted({int(sh["frame"]) for sh in tracked_shapes})
         current_by_id: dict[int, dict[str, Any]] = {}
         for fi in frames_touched:
-            for row in self.adapter.read_annotations(task_id, fi):
+            for row in adapter.read_annotations(task_id, fi):
                 if row.get("id") is not None:
                     current_by_id[int(row["id"])] = row
 
@@ -419,7 +528,7 @@ class WritebackService:
                 to_delete.append(sid)
 
         if to_delete:
-            self.adapter.delete_annotations_by_ids(task_id, to_delete)
+            adapter.delete_annotations_by_ids(task_id, to_delete)
 
         # Read back after delete to verify every requested deletion succeeded.
         after_ids: set[int] = set()
