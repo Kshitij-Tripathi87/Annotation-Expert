@@ -60,6 +60,14 @@ class VerifiedRuntimeBundle:
             )
         return matches[0]
 
+    def resolve_file(self, *, kind: str) -> VerifiedBundleFile:
+        matches = [item for item in self.files if item.kind == kind]
+        if len(matches) != 1:
+            raise BundleVerificationError(
+                f"Expected exactly one signed file of kind {kind!r}; found {len(matches)}"
+            )
+        return matches[0]
+
 
 def _canonical_json(value: dict[str, Any]) -> bytes:
     return json.dumps(
@@ -156,7 +164,10 @@ def verify_runtime_bundle(
         relative = str(entry.get("path") or "")
         expected = str(entry.get("sha256") or "").lower()
         kind = str(entry.get("kind") or "")
-        if not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
+        if (
+            not relative or "\\" in relative or Path(relative).is_absolute()
+            or ".." in Path(relative).parts
+        ):
             raise BundleVerificationError("Runtime bundle contains an unsafe relative path")
         if relative in seen_paths:
             raise BundleVerificationError(f"Runtime bundle repeats file path {relative!r}")
