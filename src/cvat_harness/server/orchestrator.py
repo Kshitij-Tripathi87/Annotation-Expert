@@ -102,7 +102,7 @@ class Orchestrator:
                             "content": (
                                 "Return one JSON object with keys action ('track_selected_part' or "
                                 "'annotate_range'), summary, frame_start, and frame_end. "
-                                "summary must be a short plain-language sentence in the same language or natural "
+                                "scope_kind must be current_context, frame_range, entire_job, or ambiguous. "
                                 "code-mixed style as the confirmed user command. frame_start and frame_end must both be "
                                 "integers for an explicit requested range, or both null when the user did not specify "
                                 "a range. If the user says all/entire job, use the authorized job bounds provided. "
@@ -110,7 +110,7 @@ class Orchestrator:
                                 "Kannada-English, Tamil-English). Understand the operational intent directly; do not "
                                 "require English translation. Preserve exact CVAT terminology, project label names, IDs, "
                                 "frame numbers, directions, negations, and uncertainty. If the command is ambiguous, "
-                                "do not invent missing scope: return null range bounds. Never invent tools, task IDs, "
+                                "do not invent missing scope: use scope_kind ambiguous and null range bounds. ""Never invent tools, task IDs, "
                                 "frame bounds, classes, or write permissions."
                             ),
                         },
@@ -127,24 +127,37 @@ class Orchestrator:
                     ],
                     trace_id=trace_id,
                 )
-                required_fields = {"action", "summary", "frame_start", "frame_end"}
+                required_fields = {"action", "summary", "scope_kind", "frame_start", "frame_end"}
                 if not required_fields.issubset(res.data):
                     raise ValueError("Planner response omitted required intent fields")
                 chosen_action = res.data["action"]
                 if chosen_action not in ("track_selected_part", "annotate_range"):
                     raise ModelGatewayError(f"Disallowed planner action: {chosen_action!r}")
+                scope_kind = res.data["scope_kind"]
+                if scope_kind == "ambiguous":
+                    raise ValueError("The voice command is ambiguous; clarify the task or frame scope before running")
+                if scope_kind not in ("current_context", "frame_range", "entire_job"):
+                    raise ValueError("Planner returned an unsupported scope kind")
                 raw_start = res.data.get("frame_start")
                 raw_end = res.data.get("frame_end")
-                if (raw_start is None) != (raw_end is None):
-                    raise ValueError("Planner must return both frame bounds or neither")
-                if raw_start is not None:
+                if scope_kind == "frame_range":
+                    if raw_start is None or raw_end is None:
+                        raise ValueError("Planner did not resolve the explicit frame range")
                     if (
                         not isinstance(raw_start, int) or isinstance(raw_start, bool)
                         or not isinstance(raw_end, int) or isinstance(raw_end, bool)
                     ):
                         raise ValueError("Planner returned non-integer frame bounds")
                     chosen_start, chosen_end = raw_start, raw_end
+                elif scope_kind == "entire_job":
+                    if job_bounds is None:
+                        raise ValueError("Cannot use entire_job scope without authorized CVAT job bounds")
+                    if raw_start != job_bounds[0] or raw_end != job_bounds[1]:
+                        raise ValueError("Planner's entire_job range does not match authorized CVAT job bounds")
+                    chosen_start, chosen_end = job_bounds
                 else:
+                    if raw_start is not None or raw_end is not None:
+                        raise ValueError("current_context scope must not override frame bounds")
                     chosen_start, chosen_end = req.frame_start, req.frame_end
                 if chosen_start < 0 or chosen_end < chosen_start:
                     raise ValueError("Planner returned an invalid frame range")
@@ -169,13 +182,9 @@ class Orchestrator:
                     req.command_text,
                     re.IGNORECASE,
                 )
-                if range_hint and raw_start is None:
+                if range_hint and scope_kind != "frame_range":
                     raise ValueError("Planner did not resolve the explicit frame range in the command")
-                if job_bounds is None and re.search(
-                    r"(?:all|every|whole|entire)\s+(?:the\s+)?(?:frames?|video|task|sequence)",
-                    req.command_text,
-                    re.IGNORECASE,
-                ):
+                if scope_kind == "entire_job" and job_bounds is None:
                     raise ValueError("Cannot resolve all frames without authorized CVAT job bounds")
                 summary = raw_summary.strip()[:500]
                 planned_req = req.model_copy(update={"frame_start": chosen_start, "frame_end": chosen_end})
@@ -218,15 +227,18 @@ class Orchestrator:
                 "The instruction could not be interpreted safely by deterministic rules; no run was queued."
             )
         chosen_start, chosen_end = req.frame_start, req.frame_end
+        scope_kind = "current_context"
         explicit_range = re.search(
             r"\bframes?\s*(\d+)\s*(?:to|through|until|-)\s*(\d+)\b",
             command,
         )
         if explicit_range:
+            scope_kind = "frame_range"
             chosen_start, chosen_end = int(explicit_range.group(1)), int(explicit_range.group(2))
         elif re.search(r"\b(all|every|whole|entire)\b.*\b(frames?|video|task|sequence)\b", command):
             if job_bounds is None:
                 raise ValueError("Cannot expand to all frames because the authorized CVAT job range is unavailable")
+            scope_kind = "entire_job"
             chosen_start, chosen_end = job_bounds
         if job_bounds is not None and (chosen_start < job_bounds[0] or chosen_end > job_bounds[1]):
             raise ValueError("Requested frame range is outside the authorized CVAT job")
@@ -245,6 +257,7 @@ class Orchestrator:
             job_id=req.job_id,
             frame_start=chosen_start,
             frame_end=chosen_end,
+            scope_kind=scope_kind,
             classes=req.classes,
             summary=f"Run {action} on task {req.task_id}, job {req.job_id}, frames {chosen_start}–{chosen_end} (drafts require chunk approval).",
             steps=self._default_steps(action, fallback_req),
