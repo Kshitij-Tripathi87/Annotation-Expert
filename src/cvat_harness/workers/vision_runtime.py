@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from ..backends.sam3_1 import Sam3Backend
-from ..geometry import box_from_mask
+from ..backends.vision_tools import VisionBackendTools, VisionCallContext
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,11 @@ class Sam3MaskProposer:
             raise ValueError("max_proposals_per_frame must be positive")
         self.backend = backend
         self.identity = identity
+        self.tools = VisionBackendTools(
+            backend,
+            model_id=identity.model_id,
+            model_version=identity.version,
+        )
         self.max_proposals_per_frame = max_proposals_per_frame
 
     def __call__(
@@ -46,33 +51,46 @@ class Sam3MaskProposer:
                 "No CVAT label names were supplied in authorized task context; refusing unscoped segmentation"
             )
 
+        vision_context = VisionCallContext(
+            organization_id=str(context.get("organization_id") or ""),
+            project_id=str(context.get("project_id") or ""),
+            task_id=int(context.get("task_id") or 0),
+            job_id=int(context.get("job_id") or 0),
+            run_id=str(context.get("run_id") or ""),
+            frame_start=int(context.get("frame_start", frame_index)),
+            frame_end=int(context.get("frame_end", frame_index)),
+            allowed_labels=tuple(str(label).strip() for label in labels if str(label).strip()),
+        )
+        selection = context.get("selection") or {}
+        selection_box = None
+        if (
+            selection
+            and int(selection.get("frame", -1)) == frame_index
+            and all(name in selection for name in ("x1", "y1", "x2", "y2"))
+        ):
+            selection_box = tuple(int(selection[name]) for name in ("x1", "y1", "x2", "y2"))
+
         proposals: list[dict[str, Any]] = []
-        for label in labels:
-            class_name = str(label).strip()
-            if not class_name:
-                continue
-            masks = self.backend.segment_image(
+        for label in vision_context.allowed_labels:
+            results = self.tools.segment_frame(
+                vision_context,
                 image,
-                prompt=class_name,
-                label=class_name,
+                frame=frame_index,
+                label=label,
+                positive_box=selection_box,
+                max_candidates=self.max_proposals_per_frame,
             )
-            for candidate in masks:
-                mask = np.asarray(candidate.mask).astype(bool)
-                if mask.shape != image.shape[:2] or not mask.any():
-                    continue
-                box = box_from_mask(mask)
-                if box[2] <= box[0] or box[3] <= box[1]:
-                    continue
+            for candidate in results:
                 proposals.append({
-                    "label": class_name,
-                    "box": list(box),
-                    "mask": mask,
-                    "score": float(candidate.score),
+                    "label": candidate.label,
+                    "box": list(candidate.box),
+                    "mask": candidate.mask,
+                    "score": candidate.score,
                     # Vision output is a proposal. Verification/review decides acceptance.
                     "decision": "review",
-                    "model_id": self.identity.model_id,
-                    "model_version": self.identity.version,
-                    "provenance": "local_model",
+                    "model_id": candidate.model_id,
+                    "model_version": candidate.model_version,
+                    "provenance": candidate.provenance,
                     "reasons": ["sam3_promptable_mask_requires_human_review"],
                 })
         proposals.sort(key=lambda item: float(item["score"]), reverse=True)
