@@ -5,7 +5,9 @@ it closes capture and transcribes the buffered audio; no audio file is written.
 """
 from __future__ import annotations
 
+import io
 import threading
+import wave
 from typing import Any
 
 import numpy as np
@@ -14,16 +16,18 @@ import numpy as np
 class VoiceInput:
     def __init__(
         self,
-        model_size: str = "base.en",
+        model_size: str | None = "base.en",
         device: str = "cpu",
         language: str | None = "en",
         sample_rate: int = 16000,
         compute_type: str | None = "int8",
         max_seconds: float = 12.0,
     ):
-        from faster_whisper import WhisperModel
-
-        self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        self.model = None
+        if model_size:
+            from faster_whisper import WhisperModel
+            self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        self.has_local_model = self.model is not None
         self.language = language
         self.sr = sample_rate
         self.max_seconds = max_seconds
@@ -67,8 +71,8 @@ class VoiceInput:
                 self._chunks = []
             raise
 
-    def stop_recording(self) -> str:
-        """Stop capture, enforce the duration cap, and return a transcript."""
+    def _stop_capture(self) -> np.ndarray:
+        """Close the input stream and return captured samples without writing a file."""
         import time
 
         with self._lock:
@@ -78,19 +82,38 @@ class VoiceInput:
             self._chunks = []
             started_at = self._started_at
         if stream is None:
-            return ""
+            return np.zeros(0, dtype=np.float32)
         try:
             stream.stop()
         finally:
             stream.close()
         if time.monotonic() - started_at > self.max_seconds:
             raise ValueError(f"Recording exceeded the {self.max_seconds:g}s limit")
-        audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
-        return self.transcribe(audio)
+        return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+
+    def stop_recording_audio(self) -> bytes:
+        """Stop capture and encode bounded mono PCM WAV in memory for hosted ASR."""
+        audio = self._stop_capture()
+        if audio.size == 0:
+            return b""
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2")
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(self.sr)
+            wav.writeframes(pcm.tobytes())
+        return buffer.getvalue()
+
+    def stop_recording(self) -> str:
+        """Stop capture and transcribe locally when a local model was provisioned."""
+        return self.transcribe(self._stop_capture())
 
     def transcribe(self, audio: np.ndarray) -> str:
         if audio.size == 0:
             return ""
+        if self.model is None:
+            raise RuntimeError("No local speech model is configured; use hosted transcription")
         segments, _ = self.model.transcribe(
             audio, language=self.language, vad_filter=True,
             beam_size=5,
