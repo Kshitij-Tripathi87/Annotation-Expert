@@ -89,3 +89,40 @@ def test_sqs_requires_fifo_queue_urls_and_bounded_lease():
     queue = SqsWorkQueue({"inference": "https://sqs.example/queue.fifo"}, client=FakeSqs())
     with pytest.raises(ValueError, match="12 hours"):
         queue.lease("inference", lease_seconds=50000)
+
+
+def test_sqs_rejects_old_receipt_handle_after_reclaim():
+    class ReclaimedSqs(FakeSqs):
+        def __init__(self):
+            super().__init__()
+            self.receipts = iter(["receipt-old", "receipt-new"])
+
+        def receive_message(self, **kwargs):
+            receipt = next(self.receipts)
+            return {
+                "Messages": [{
+                    "MessageId": "same-sqs-message",
+                    "ReceiptHandle": receipt,
+                    "Body": json.dumps({
+                        "queue_name": "inference",
+                        "idempotency_key": "run-1",
+                        "payload": {"run_id": "run-1"},
+                    }),
+                    "Attributes": {"ApproximateReceiveCount": "1"},
+                }]
+            }
+
+    client = ReclaimedSqs()
+    queue = SqsWorkQueue(
+        {"inference": "https://sqs.example/pvh.fifo"},
+        client=client,
+    )
+    first = queue.lease("inference")
+    second = queue.lease("inference")
+
+    assert first is not None and second is not None
+    assert first.message_id == second.message_id
+    assert first.lease_token != second.lease_token
+    assert not queue.extend(first.message_id, first.lease_token, lease_seconds=60)
+    assert not queue.ack(first.message_id, first.lease_token)
+    assert queue.ack(second.message_id, second.lease_token)
