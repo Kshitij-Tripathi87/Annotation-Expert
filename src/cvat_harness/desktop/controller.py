@@ -38,6 +38,8 @@ class HostedHudController(QObject):
         self.active_run: dict[str, Any] | None = None
         self.pending_chunk_index: int | None = None
         self._last_seq = 0
+        self._last_voice_language = None
+        self._last_voice_language_probability = None
 
         # Wire every HUD signal to real hosted backend operations.
         hud.submitted.connect(lambda text: self.submit_command(text, input_source="typed"))
@@ -71,8 +73,19 @@ class HostedHudController(QObject):
                     source=ContextSource.USER_SELECTED,
                 )
             self.hud.context.setText(f"{identity['organization_id']} · {self.ctx.format_line()}")
+            voice_status = {"available": False}
+            if self.voice is not None and not getattr(self.voice, "has_local_model", False):
+                try:
+                    voice_status = self.client.voice_status()
+                except Exception:
+                    voice_status = {"available": False}
+                self.hud.btn_mic.setEnabled(bool(voice_status.get("available")))
+                if voice_status.get("available"):
+                    self.hud.btn_mic.setToolTip("Hosted multilingual speech is ready.")
+                else:
+                    self.hud.btn_mic.setToolTip("Hosted speech is not configured. Set SARVAM_API_KEY on the API service.")
             self.hud.set_status("Ready. Select an object and describe the task.")
-            return {"identity": identity, "jobs": jobs, "projects": jobs_resp.get("projects", [])}
+            return {"identity": identity, "jobs": jobs, "projects": jobs_resp.get("projects", []), "voice": voice_status}
         except ApiClientError as exc:
             self.hud.set_status(f"Connection denied (HTTP {exc.status_code}): {exc}")
             raise
@@ -325,7 +338,8 @@ class HostedHudController(QObject):
             self.voice.start_recording()
             self._ptt_active = True
             self.hud.btn_mic.setText("Listening…")
-            self.hud.set_status("Listening locally. Release to review the transcript.")
+            source = "local speech model" if getattr(self.voice, "has_local_model", False) else "hosted multilingual speech"
+            self.hud.set_status("Listening locally. Release to review the transcript (" + source + ").")
         except Exception as exc:
             self.hud.set_status(f"Microphone unavailable: {exc}")
 
@@ -339,7 +353,24 @@ class HostedHudController(QObject):
 
         def transcribe():
             try:
-                transcript = self.voice.stop_recording()
+                if getattr(self.voice, "has_local_model", False):
+                    transcript = self.voice.stop_recording()
+                    self._last_voice_language = None
+                    self._last_voice_language_probability = None
+                else:
+                    audio = self.voice.stop_recording_audio()
+                    result = self.client.transcribe_voice(
+                        audio,
+                        mode="codemix",
+                        keyterms=[
+                            "CVAT", "annotation", "annotate", "bounding box", "polygon",
+                            "mask", "segmentation", "track ID", "frame", "keyframe",
+                            "occlusion", "interpolation", "label",
+                        ],
+                    )
+                    transcript = str(result.get("transcript") or "")
+                    self._last_voice_language = result.get("language_code")
+                    self._last_voice_language_probability = result.get("language_probability")
                 self.voice_ready.emit(transcript or "")
             except Exception as exc:
                 self.voice_error.emit(str(exc))
@@ -353,6 +384,13 @@ class HostedHudController(QObject):
         # Voice-originated commands always enter the server's transcript-review
         # state; no plan or tool call runs before the user confirms the text.
         self.submit_command(transcript.strip(), input_source="voice_confirmed")
+        language = self._last_voice_language
+        probability = self._last_voice_language_probability
+        if language:
+            confidence = (" · language confidence " + str(round(probability * 100)) + "%") if isinstance(probability, (int, float)) else ""
+            self.hud.transcript_label.setText(
+                "Detected " + language + confidence + ". Review the transcript; correct technical terms before confirming."
+            )
 
     def _on_voice_error(self, message: str) -> None:
         self.hud.set_status(f"Voice input failed: {message}")
