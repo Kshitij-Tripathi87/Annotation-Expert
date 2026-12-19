@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import io
 import sys
 import types
+import wave
 
 import numpy as np
 import pytest
@@ -64,3 +66,18 @@ def test_stop_without_active_recording_is_safe(monkeypatch):
     install_fakes(monkeypatch)
     voice = VoiceInput(model_size="local-model", device="cpu", compute_type="int8")
     assert voice.stop_recording() == ""
+
+
+
+def test_hosted_capture_encodes_wav_in_memory_without_local_model(monkeypatch):
+    install_fakes(monkeypatch)
+    voice = VoiceInput(model_size=None)
+    assert voice.has_local_model is False
+    voice.start_recording()
+    payload = voice.stop_recording_audio()
+    assert payload.startswith(b"RIFF")
+    with wave.open(io.BytesIO(payload), "rb") as wav:
+        assert wav.getnchannels() == 1
+        assert wav.getframerate() == 16000
+        assert wav.getnframes() == 160
+        assert wav.getsampwidth() == 2
