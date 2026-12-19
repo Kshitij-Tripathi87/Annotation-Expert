@@ -140,9 +140,9 @@ This is an integration milestone, not production qualification. Still required:
   Kannada-English and other target languages, including negatives, ranges, labels and IDs.
 - Real hosted planner model registration, benchmark and tenant-isolation test.
 - Prompt-injection tests against speech transcripts and visual text in frames.
-- Confidence/ambiguity policy that asks the user rather than guesses.
-- Speech synthesis and spoken progress responses are **not wired yet**; the current HUD presents
-  text status and transcript review. Treat TTS as the next voice-agent milestone.
+- End-to-end clarification UI for ambiguous targets, operation types and frame scopes.
+- Verify speaker IDs and pronunciation for every configured TTS locale.
+- Realtime streaming ASR/TTS, interruption and barge-in are future latency/interaction milestones.
 
 ## 7. HUD placement
 
