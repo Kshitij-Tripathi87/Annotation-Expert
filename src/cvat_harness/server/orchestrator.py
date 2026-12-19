@@ -89,13 +89,14 @@ class Orchestrator:
                             "role": "system",
                             "content": (
                                 "Return one JSON object with keys action ('track_selected_part' or "
-                                "'annotate_range') and summary (short plain-language sentence). "
+                                "'annotate_range') and summary (short plain-language sentence in the same language "
+                                "or natural code-mixed style as the confirmed user command). "
                                 "The user's command may be in any language or code-mixed (for example Hindi-English, "
                                 "Kannada-English, Tamil-English). Understand the operational intent directly; do not "
-                                "require English translation. Preserve exact class names, IDs, frame numbers, directions, "
-                                "negations, and uncertainty. If the command is ambiguous, describe only what is grounded "
-                                "in the supplied context and do not invent missing scope. Never invent tools, task IDs, "
-                                "frame bounds, classes, or write permissions."
+                                "require English translation. Preserve exact CVAT terminology, project label names, IDs, "
+                                "frame numbers, directions, negations, and uncertainty. If the command is ambiguous, "
+                                "describe only what is grounded in the supplied context and do not invent missing scope. "
+                                "Never invent tools, task IDs, frame bounds, classes, or write permissions."
                             ),
                         },
                         {
