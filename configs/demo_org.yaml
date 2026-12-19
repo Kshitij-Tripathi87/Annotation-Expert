@@ -1,0 +1,56 @@
+# 3-day demo config: video box-tracks on the mock CVAT adapter.
+# Offline / air-gapped: point base_url at LM Studio (default http://localhost:1234/v1)
+# or llama.cpp server. Model ids are config values, never hardcoded in code.
+org: acme_demo
+database_url: "sqlite:///:memory:"
+chunk_frames: 300                    # long videos run as approve-able chunks; matches agent limit
+
+classes:
+  - name: crate
+    prompt: "A wooden shipping crate, whole box including all visible sides."
+    confusable: [cone]
+    params: {stub_color: [150, 90, 40]}
+  - name: ball
+    prompt: "A round blue ball. Not a blue sticker or marking."
+    confusable: [crate]
+    params: {stub_color: [40, 80, 220]}
+  - name: cone
+    prompt: "An orange traffic cone."
+    confusable: [crate]
+    min_area: 48
+    params: {stub_color: [240, 140, 20]}
+
+proposers:
+  # Local VLM returns normalized xyxy boxes (new vlm_boxes backend). If the endpoint is down
+  # it returns zero candidates for that frame; it never fabricates detections.
+  - backend: vlm_boxes
+    params: {name: vlm_boxes, base_url: "http://localhost:1234/v1", model: "your-local-vision-model", timeout: 60}
+  # Synthetic-video fallback / second NMS source. For a fully offline rehearsal WITHOUT a VLM,
+  # remove the vlm_boxes entry above and use the stub verifier below.
+  - backend: stub_color
+    params: {name: stub_color, seed: 1}
+
+verifier:
+  backend: openai_compat
+  params: {base_url: "http://localhost:1234/v1", model: "your-local-vision-model", timeout: 60}
+  # Offline rehearsal without a VLM: use this instead
+  # backend: stub_color
+  # params: {reject_dist: 40}
+
+embedder:
+  backend: color_hist
+
+routing:
+  accept_conf: 0.75
+  reject_conf: 0.85
+  track_vote_margin: 0.6
+
+geometry: {context_margin: 0.25, nms_iou: 0.5, link_iou: 0.3}
+
+cvat:
+  backend: mock                      # real CvatSdkAdapter is post-demo work
+
+guideline_seeds:
+  - {class_name: null, kind: global, text: "Label only whole, individually visible objects. Ignore faded or partial colour patches."}
+
+mine_min_count: 3

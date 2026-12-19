@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cvat-harness"
+version = "0.1.0"
+description = "Backend-agnostic annotation harness for CVAT: propose, clean, verify, route, learn."
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "pillow", "sqlalchemy>=2.0", "pyyaml", "fastapi", "uvicorn", "httpx"]
+
+[project.optional-dependencies]
+cvat = ["cvat-sdk"]
+dev = ["pytest"]
+agent = ["PySide6", "pynput", "mss", "faster-whisper", "sounddevice"]
+
+[project.scripts]
+harness = "cvat_harness.cli:main"
+harness-agent = "cvat_harness.agent.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cvat_harness = ["defaults/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

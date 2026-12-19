@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.pytest-tmp*/
+.wheeltest/
+dist/
+build/
+
+# Runtime & local artifacts (never commit DBs, audio, logs, or secrets)
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+agent_audit.jsonl
+*.wav
+*.mp4
+*.env
+.env.*
+secrets/
+
+# OS / editor
+.DS_Store
+Thumbs.db

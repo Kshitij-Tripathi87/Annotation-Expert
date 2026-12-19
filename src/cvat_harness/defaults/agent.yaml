@@ -1,0 +1,27 @@
+# Local annotation agent settings. Model names are EXAMPLES: use whatever you have installed.
+corner: top-right                 # top-right | top-left | bottom-right | bottom-left
+hotkey: "<ctrl>+<alt>+j"          # summon without the browser's right-click menu
+ptt_hotkey: "<ctrl>+<alt>+k"      # push-to-talk (needs voice.enabled)
+audit_log: "agent_audit.jsonl"    # every command, decision and result, one JSON per line
+canvas: [320, 160, 1100, 700]     # x, y, width, height of CVAT's image canvas on screen (fit-to-window)
+demo_frames: 1000                  # harness-agent --demo: long video, chunked and approved per chunk
+
+limits:
+  max_frames_per_run: 300         # autonomous mode refuses larger runs
+  max_steps: 6
+
+# Local LLM that turns requests into tool calls. Omit this block to use the offline rule parser only.
+planner:
+  base_url: "http://localhost:11434/v1"      # Ollama, llama.cpp server, vLLM, LM Studio...
+  model: "your-local-instruct-model"
+
+# Local vision model that reads CVAT's screen (task, frame, selected label). Omit to type the context instead.
+vlm:
+  base_url: "http://localhost:11434/v1"
+  model: "your-local-vision-model"
+
+voice:
+  enabled: false                  # needs: pip install faster-whisper sounddevice
+  model_size: small
+  device: auto
+  language: en

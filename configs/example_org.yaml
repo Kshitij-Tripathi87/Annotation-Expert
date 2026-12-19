@@ -1,0 +1,46 @@
+# Example organization config. Everything an org varies lives here: database, classes, models, thresholds.
+org: acme_demo
+database_url: "sqlite:///:memory:"        # any SQLAlchemy URL: postgresql+psycopg://..., mysql+pymysql://...
+
+classes:
+  - name: crate
+    prompt: "A wooden shipping crate, whole box including all visible sides."
+    confusable: [cone]
+    params: {stub_color: [150, 90, 40]}
+  - name: ball
+    prompt: "A round blue ball. Not a blue sticker or marking."
+    confusable: [crate]
+    params: {stub_color: [40, 80, 220]}
+  - name: cone
+    prompt: "An orange traffic cone."
+    confusable: [crate]
+    min_area: 48
+    params: {stub_color: [240, 140, 20]}
+
+# Local and cloud models differ only here. Mixed per organization is fine.
+proposers:
+  - backend: stub_color            # swap for: sam3 | callable (any in-process model)
+    params: {name: stub_color, seed: 1}
+verifier:
+  backend: stub_color              # swap for: openai_compat (vLLM / Ollama / llama.cpp / cloud) | callable
+  params: {reject_dist: 40}
+  # openai_compat example:
+  #   backend: openai_compat
+  #   params: {base_url: "http://gpu-box:8000/v1", model: "qwen2.5-vl-72b", api_key_env: "LLM_API_KEY"}
+embedder:
+  backend: color_hist              # swap for a real image-embedding model via: callable
+
+routing:
+  accept_conf: 0.75
+  reject_conf: 0.85
+  track_vote_margin: 0.6
+
+geometry: {context_margin: 0.25, nms_iou: 0.5, link_iou: 0.3}
+
+cvat:
+  backend: mock                    # sdk: {host, token, org} for a real CVAT Enterprise server
+
+guideline_seeds:
+  - {class_name: null, kind: global, text: "Label only whole, individually visible objects. Ignore faded or partial colour patches."}
+
+mine_min_count: 3
