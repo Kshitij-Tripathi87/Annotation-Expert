@@ -1,26 +1,102 @@
-"""Runnable background worker loop for hosted deployments (referenced by deploy/Dockerfile.worker)."""
+"""Production SAM-backed leased inference worker entry point.
+
+The worker loads pre-staged, digest-verified model weights and resolves CVAT connections per run.
+It never downloads checkpoints and never falls back to MockCVAT or an empty proposal function.
+"""
 from __future__ import annotations
 
+import argparse
 import os
 import signal
 import time
+from pathlib import Path
 
-from ..cvat_adapter import MockCVAT
+from ..server.connection_factory import ConnectionFactory
 from ..server.db import SaaSDatabase
 from ..server.events import EventLog
-from ..server.queue import InMemoryWorkQueue, RedisWorkQueue
-from .frame_worker import ProposeFn
+from ..server.queue import RedisWorkQueue
+from ..server.secrets import EnvSecretProvider
+from ..backends.sam3_1 import CheckpointRef, Sam3Backend, Sam3BackendConfig
 from .inference_worker import InferenceWorker
+from .vision_runtime import Sam3MaskProposer, VisionModelIdentity
+
+
+def _required_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Required worker configuration {name} is missing")
+    return value
+
+
+def _build_worker() -> InferenceWorker:
+    database_url = _required_env("PVH_DATABASE_URL")
+    redis_url = _required_env("PVH_REDIS_URL")
+    workspace = Path(_required_env("PVH_WORKER_WORKSPACE")).expanduser().resolve()
+    if not workspace.is_dir():
+        raise RuntimeError(f"Worker workspace does not exist: {workspace}")
+
+    checkpoint_path = _required_env("PVH_SAM3_IMAGE_CHECKPOINT")
+    checkpoint_sha = _required_env("PVH_SAM3_IMAGE_SHA256").lower()
+    model_id = _required_env("PVH_SAM3_IMAGE_MODEL_ID")
+    model_version = _required_env("PVH_SAM3_IMAGE_MODEL_VERSION")
+    device = os.environ.get("PVH_SAM3_DEVICE", "cuda").strip() or "cuda"
+
+    if device.startswith("cuda"):
+        try:
+            import torch
+        except ImportError:
+            raise RuntimeError("GPU worker image requires PyTorch; install the pinned CUDA runtime") from None
+        if not torch.cuda.is_available():
+            raise RuntimeError("PVH_SAM3_DEVICE selects CUDA but no CUDA device is available")
+        if torch.cuda.device_count() < 1:
+            raise RuntimeError("No CUDA devices were enumerated by the worker runtime")
+    elif os.environ.get("PVH_WORKER_ALLOW_CPU", "").lower() not in {"1", "true", "yes"}:
+        raise RuntimeError(
+            "Production worker defaults to CUDA. Set PVH_WORKER_ALLOW_CPU=1 only for an explicit CPU smoke test."
+        )
+
+    db = SaaSDatabase(database_url)
+    db.create_all()
+    queue = RedisWorkQueue(redis_url)
+    events = EventLog(db)
+    secrets = EnvSecretProvider()
+    connections = ConnectionFactory(db, secrets)
+
+    backend = Sam3Backend(
+        Sam3BackendConfig(
+            workspace_root=str(workspace),
+            image_checkpoint=CheckpointRef(
+                path=checkpoint_path,
+                sha256=checkpoint_sha,
+            ),
+            device=device,
+            image_confidence_threshold=float(os.environ.get("PVH_SAM3_IMAGE_THRESHOLD", "0.5")),
+            compile=os.environ.get("PVH_SAM3_COMPILE", "").lower() in {"1", "true", "yes"},
+        )
+    )
+    proposer = Sam3MaskProposer(
+        backend,
+        VisionModelIdentity(model_id=model_id, version=model_version),
+    )
+    return InferenceWorker(
+        db,
+        queue,
+        events,
+        adapter=None,
+        propose_fn=proposer,
+        adapter_resolver=connections.get_adapter,
+    )
 
 
 def run_worker_loop(
     worker: InferenceWorker,
     *,
-    poll_interval: float = 0.25,
+    poll_interval: float = 0.5,
+    lease_seconds: float = 120.0,
     max_iterations: int | None = None,
     stop_flag: list[bool] | None = None,
 ) -> int:
-    """Continuously lease and execute queued jobs until stopped or ``max_iterations`` reached."""
+    """Poll and execute durable jobs until the container receives a stop signal."""
     processed = 0
     iterations = 0
     stopped = stop_flag if stop_flag is not None else [False]
@@ -33,33 +109,37 @@ def run_worker_loop(
             try:
                 signal.signal(sig, _handle_stop)
             except ValueError:
-                pass  # non-main thread
+                pass
 
     while not stopped[0]:
         if max_iterations is not None and iterations >= max_iterations:
             break
         iterations += 1
-        did_work = worker.process_one()
+        did_work = worker.process_one(lease_seconds=lease_seconds)
         if did_work:
             processed += 1
         else:
-            time.sleep(poll_interval)
+            time.sleep(max(0.05, poll_interval))
     return processed
 
 
-def main() -> int:
-    db_url = os.environ.get("PVH_DATABASE_URL", "sqlite:///pvh_local.db")
-    db = SaaSDatabase(db_url)
-    db.create_all()
-    redis_url = os.environ.get("PVH_REDIS_URL")
-    queue = RedisWorkQueue(redis_url) if redis_url else InMemoryWorkQueue()
-    events = EventLog(db)
-    adapter = MockCVAT()
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="pvh-inference-worker")
+    parser.add_argument("--once", action="store_true", help="process at most one queued run")
+    parser.add_argument("--max-iterations", type=int, default=None)
+    parser.add_argument("--poll-interval", type=float, default=float(os.environ.get("PVH_WORKER_POLL_SECONDS", "0.5")))
+    parser.add_argument("--lease-seconds", type=float, default=float(os.environ.get("PVH_WORKER_LEASE_SECONDS", "120")))
+    args = parser.parse_args(argv)
 
-    default_propose: ProposeFn = lambda _img, _fi, _ctx: []
-    worker = InferenceWorker(db, queue, events, adapter, default_propose)
-    count = run_worker_loop(worker)
-    print(f"Worker exited cleanly after processing {count} run(s).")
+    worker = _build_worker()
+    max_iterations = 1 if args.once else args.max_iterations
+    count = run_worker_loop(
+        worker,
+        poll_interval=args.poll_interval,
+        lease_seconds=args.lease_seconds,
+        max_iterations=max_iterations,
+    )
+    print(f"CVAT-HARNESS SAM inference worker exited after processing {count} run(s).")
     return 0
 
 
