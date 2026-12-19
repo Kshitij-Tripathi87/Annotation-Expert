@@ -120,6 +120,25 @@ class VoiceInput:
         )
         return " ".join(segment.text.strip() for segment in segments).strip()
 
+    @staticmethod
+    def play_wav(payload: bytes) -> None:
+        """Play a bounded PCM WAV response using the existing sounddevice dependency."""
+        import sounddevice as sd
+
+        if not payload or len(payload) > 5_000_000:
+            raise ValueError("Speech output is empty or exceeds the 5 MB limit")
+        with wave.open(io.BytesIO(payload), "rb") as wav:
+            channels = wav.getnchannels()
+            sample_width = wav.getsampwidth()
+            sample_rate = wav.getframerate()
+            frames = wav.readframes(wav.getnframes())
+        if sample_width != 2 or channels not in (1, 2) or not frames:
+            raise ValueError("Speech output must be non-empty PCM16 mono or stereo WAV")
+        samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+        if channels == 2:
+            samples = samples.reshape(-1, 2)
+        sd.play(samples, samplerate=sample_rate, blocking=True)
+
     def listen(self, max_seconds: float | None = None) -> str:
         """Compatibility helper for non-HUD callers; the hosted HUD uses held PTT."""
         import sounddevice as sd
