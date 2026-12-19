@@ -204,7 +204,7 @@ class InterpretedPlan(StrictModel):
     job_id: int = Field(gt=0)
     frame_start: int = Field(ge=0)
     frame_end: int = Field(ge=0)
-    scope_kind: Literal["current_selection", "frame_range", "entire_job", "unspecified"] = "unspecified"
+    scope_kind: Literal["current_context", "frame_range", "entire_job", "unspecified"] = "unspecified"
     classes: list[str] = Field(default_factory=list)
     summary: str = Field(min_length=1, max_length=500)
     steps: list[PlanStep] = Field(min_length=1, max_length=12)
