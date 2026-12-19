@@ -90,8 +90,11 @@ class MockCVAT:
             elif "box" in s:
                 rec["box"] = [int(v) for v in s["box"]]
             stored = copy.deepcopy(rec)
-            if self.inject_readback_mismatch and "box" in stored:
-                stored["box"][0] += 5
+            if self.inject_readback_mismatch:
+                if "points" in stored and stored["type"] == "rectangle":
+                    stored["points"][0] += 5
+                if "box" in stored:
+                    stored["box"][0] += 5
             t["annotations"][sid] = stored
             created.append(rec)
         return created
