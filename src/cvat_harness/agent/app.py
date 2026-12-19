@@ -58,6 +58,8 @@ def main(argv=None):
                     help="connect the thin Windows HUD to the hosted SaaS backend URL (HTTPS or loopback)")
     ap.add_argument("--token-env", default="PVH_USER_TOKEN",
                     help="environment variable holding the user's hosted API bearer token")
+    ap.add_argument("--voice-model-path", default=os.environ.get("PVH_WHISPER_MODEL_PATH"),
+                    help="path to a locally provisioned Faster-Whisper model directory; no automatic download")
     ap.add_argument("--demo-frames", type=int, default=None,
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
@@ -74,7 +76,19 @@ def main(argv=None):
         app = QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
         overlay, hud = Overlay(), Hud(settings.corner, supervised_only=True)
-        ctl = HostedHudController(client, hud, overlay)
+        voice = None
+        if a.voice_model_path:
+            from pathlib import Path
+            model_path = Path(a.voice_model_path).expanduser()
+            if model_path.is_dir():
+                try:
+                    from .voice import VoiceInput
+                    voice = VoiceInput(str(model_path), device="cpu", language="en", compute_type="int8")
+                except Exception as exc:
+                    hud.set_status(f"Voice model could not be loaded: {exc}")
+            else:
+                hud.set_status("Voice model path does not exist; microphone remains disabled.")
+        ctl = HostedHudController(client, hud, overlay, voice=voice)
         try:
             ctl.connect()
         except Exception:
