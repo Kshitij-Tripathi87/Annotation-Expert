@@ -11,8 +11,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Optional
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..geometry import box_from_mask, decode_mask_rle, encode_mask_rle, mask_to_polygon
 from .contracts import Role
 from .tool_dispatcher import SpecialistRole, ToolDefinition, ToolDispatcher, ToolRisk
 
@@ -122,6 +124,33 @@ class PreviewOut(GenericOut):
     requires_human_approval: bool = True
 
 
+class MaskIn(_Strict):
+    mask_rle: dict[str, Any]
+
+
+class MaskGeometryOut(GenericOut):
+    bbox_xyxy: Optional[list[int]] = None
+    mask: Optional[dict[str, Any]] = None
+    polygon: Optional[list[list[int]]] = None
+    polygon_raster_iou: Optional[float] = None
+
+
+def _default_encode_mask(args: MaskIn, _ctx, _p) -> dict[str, Any]:
+    mask = decode_mask_rle(args.mask_rle)
+    return {"mask": encode_mask_rle(mask), "provenance": "deterministic_geometry"}
+
+
+def _default_mask_to_bbox(args: MaskIn, _ctx, _p) -> dict[str, Any]:
+    mask = decode_mask_rle(args.mask_rle)
+    return {"bbox_xyxy": list(box_from_mask(mask)), "provenance": "deterministic_geometry"}
+
+
+def _default_mask_to_polygon(args: MaskIn, _ctx, _p) -> dict[str, Any]:
+    mask = decode_mask_rle(args.mask_rle)
+    poly, iou = mask_to_polygon(mask)
+    return {"polygon": poly, "polygon_raster_iou": iou, "provenance": "deterministic_geometry"}
+
+
 def build_default_dispatcher(
     *,
     handlers: dict[str, Callable] | None = None,
@@ -218,6 +247,36 @@ def build_default_dispatcher(
             input_schema=MemoryIn,
             output_schema=MemoryOut,
             handler=h.get("retrieve_exemplars"),
+        ),
+        ToolDefinition(
+            name="mask_to_bbox",
+            role_owner=SpecialistRole.ANNOTATION,
+            risk=ToolRisk.COMPUTE,
+            min_role=Role.ANNOTATOR,
+            description="Compute tight bounding box from a binary RLE mask.",
+            input_schema=MaskIn,
+            output_schema=MaskGeometryOut,
+            handler=h.get("mask_to_bbox", _default_mask_to_bbox),
+        ),
+        ToolDefinition(
+            name="mask_to_polygon",
+            role_owner=SpecialistRole.ANNOTATION,
+            risk=ToolRisk.COMPUTE,
+            min_role=Role.ANNOTATOR,
+            description="Extract fidelity-checked polygon if mask is single and hole-free.",
+            input_schema=MaskIn,
+            output_schema=MaskGeometryOut,
+            handler=h.get("mask_to_polygon", _default_mask_to_polygon),
+        ),
+        ToolDefinition(
+            name="encode_mask",
+            role_owner=SpecialistRole.ANNOTATION,
+            risk=ToolRisk.COMPUTE,
+            min_role=Role.ANNOTATOR,
+            description="Preserve binary mask in lossless row-major RLE format.",
+            input_schema=MaskIn,
+            output_schema=MaskGeometryOut,
+            handler=h.get("encode_mask", _default_encode_mask),
         ),
         # Review / verification specialist
         ToolDefinition(

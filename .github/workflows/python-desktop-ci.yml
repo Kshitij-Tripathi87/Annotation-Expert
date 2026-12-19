@@ -5,6 +5,8 @@ on:
     branches:
       - main
       - feat/agentic-core-and-hud
+      - feat/windows-hud-and-voice
+      - feat/portable-worker-and-modes
   pull_request:
   workflow_dispatch:
 

@@ -12,6 +12,7 @@ from starlette.testclient import TestClient
 
 from cvat_harness.agent.ui import Hud
 from cvat_harness.cvat_adapter import MockCVAT
+from tests.desktop._transport import TestClientTransport
 from cvat_harness.desktop.api_client import HostedApiClient
 from cvat_harness.desktop.auth import redact_headers
 from cvat_harness.desktop.context import DesktopContext
@@ -71,7 +72,7 @@ def test_hosted_api_client_connects_to_fastapi_service(tmp_path: Path):
 
     settings = DesktopSettings(server_url="http://127.0.0.1:8080", supervised_only=True)
     # Reuse TestClient's transport so the thin desktop client exercises real FastAPI serialization.
-    client = HostedApiClient(settings, tok, transport=test_client._transport)
+    client = HostedApiClient(settings, tok, transport=TestClientTransport(test_client))
     me = client.me()
     assert me["organization_id"] == "org-d"
     created = client.create_run(
