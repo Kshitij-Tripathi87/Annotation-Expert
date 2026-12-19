@@ -19,11 +19,20 @@ class VisionModelIdentity:
 class Sam3MaskProposer:
     """Turn SAM image masks into review-only proposals for the durable chunk worker."""
 
-    def __init__(self, backend: Sam3Backend, identity: VisionModelIdentity):
+    def __init__(
+        self,
+        backend: Sam3Backend,
+        identity: VisionModelIdentity,
+        *,
+        max_proposals_per_frame: int = 100,
+    ):
         if not identity.model_id.strip() or not identity.version.strip():
             raise ValueError("SAM model ID and immutable version are required")
+        if max_proposals_per_frame < 1:
+            raise ValueError("max_proposals_per_frame must be positive")
         self.backend = backend
         self.identity = identity
+        self.max_proposals_per_frame = max_proposals_per_frame
 
     def __call__(
         self,
@@ -66,4 +75,5 @@ class Sam3MaskProposer:
                     "provenance": "local_model",
                     "reasons": ["sam3_promptable_mask_requires_human_review"],
                 })
-        return proposals
+        proposals.sort(key=lambda item: float(item["score"]), reverse=True)
+        return proposals[: self.max_proposals_per_frame]
