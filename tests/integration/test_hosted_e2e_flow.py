@@ -268,6 +268,7 @@ def test_write_timeout_enters_reconciliation_required_never_blind_retry(tmp_path
         frame_start=0,
         frame_end=2,
         command_text="Track this part.",
+        selection=SelectionBox(x1=20, y1=30, x2=60, y2=70, frame=0, image_width=120, image_height=100),
         chunk_frames=3,
         idempotency_key="e2e-timeout-001",
     )
