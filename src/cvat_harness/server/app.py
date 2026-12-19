@@ -160,11 +160,15 @@ def create_hosted_app(service: HostedService) -> FastAPI:
         artifact = service.model_registry.resolve_role(ModelRole.SPEECH_ASR, principal.organization_id)
         tts_artifact = service.model_registry.resolve_role(ModelRole.SPEECH_TTS, principal.organization_id)
         configured_languages = []
-        for language in ("hi-IN", "en-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN",
-                         "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"):
-            key = "SARVAM_TTS_SPEAKER_" + language.replace("-", "_").upper()
-            if os.environ.get(key) or (language in ("hi-IN", "en-IN") and os.environ.get("SARVAM_TTS_SPEAKER", "shubh_enhi_ads")):
-                configured_languages.append(language)
+        if tts_artifact and tts_artifact.status == "approved":
+            for language in ("hi-IN", "en-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN",
+                             "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"):
+                key = "SARVAM_TTS_SPEAKER_" + language.replace("-", "_").upper()
+                if os.environ.get(key) or (
+                    language in ("hi-IN", "en-IN")
+                    and os.environ.get("SARVAM_TTS_SPEAKER", "shubh_enhi_ads")
+                ):
+                    configured_languages.append(language)
         return {
             "available": bool(artifact and artifact.status == "approved"),
             "provider": "sarvam" if artifact else None,
