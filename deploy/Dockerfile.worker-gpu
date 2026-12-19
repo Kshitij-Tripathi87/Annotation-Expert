@@ -1,0 +1,40 @@
+# Dedicated CUDA image for CVAT-HARNESS SAM 3 / SAM 3.1 workers.
+# No model checkpoints or provider credentials are copied into this image.
+FROM python:3.12-slim
+
+ARG SAM3_COMMIT=8a0d491a3db545df8ef4a72893a01dbb5de8a33d
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PVH_SAM3_DEVICE=cuda
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    libglib2.0-0 \
+    libgl1 \
+    ca-certificates \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Meta's current SAM 3 repository install baseline: PyTorch 2.10 / CUDA 12.8 wheels.
+# The host must provide an NVIDIA driver compatible with this CUDA runtime.
+RUN python -m pip install --upgrade pip wheel setuptools \
+    && python -m pip install torch==2.10.0 torchvision --index-url https://download.pytorch.org/whl/cu128
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN python -m pip install '.[cvat,vision-geometry]'
+
+# Pin SAM source code independently from the separately staged, checksum-verified weights.
+RUN python -m pip install \
+    "git+https://github.com/facebookresearch/sam3.git@\${SAM3_COMMIT}"
+
+# Workspaces are mounted per worker task; never bake customer video into the image.
+RUN useradd --create-home --uid 10001 pvh \
+    && mkdir -p /workspace \
+    && chown -R pvh:pvh /app /workspace
+USER pvh
+
+ENTRYPOINT ["pvh-inference-worker"]
