@@ -76,6 +76,7 @@ class Orchestrator:
         req: RunCreateRequest,
         trace_id: str,
     ) -> InterpretedPlan:
+        """Interpret a confirmed instruction against one authorized CVAT job."""
         job_bounds = None
         with self.db.Session() as s:
             job = s.scalar(
@@ -89,10 +90,6 @@ class Orchestrator:
             )
             if job is not None:
                 job_bounds = (int(job.frame_start), int(job.frame_end))
-        """Use the registered remote Planner LLM when available, else deterministic rules.
-
-        Text and confirmed voice commands pass through this exact same contract.
-        """
         action = "track_selected_part" if req.selection is not None else "annotate_range"
         if self.model_gateway is not None:
             try:
@@ -130,7 +127,10 @@ class Orchestrator:
                     ],
                     trace_id=trace_id,
                 )
-                chosen_action = res.data.get("action", action)
+                required_fields = {"action", "summary", "frame_start", "frame_end"}
+                if not required_fields.issubset(res.data):
+                    raise ValueError("Planner response omitted required intent fields")
+                chosen_action = res.data["action"]
                 if chosen_action not in ("track_selected_part", "annotate_range"):
                     raise ModelGatewayError(f"Disallowed planner action: {chosen_action!r}")
                 raw_start = res.data.get("frame_start")
@@ -161,7 +161,23 @@ class Orchestrator:
                     raise ValueError(
                         "Cannot expand the selected range because authorized CVAT job bounds are unavailable"
                     )
-                summary = str(res.data.get("summary") or f"{chosen_action} frames {chosen_start}–{chosen_end}")[:500]
+                raw_summary = res.data["summary"]
+                if not isinstance(raw_summary, str) or not raw_summary.strip():
+                    raise ValueError("Planner returned an empty or invalid summary")
+                range_hint = re.search(
+                    r"(?:frames?|फ्रेम)\D{0,24}(\d+)\D{1,24}(\d+)",
+                    req.command_text,
+                    re.IGNORECASE,
+                )
+                if range_hint and raw_start is None:
+                    raise ValueError("Planner did not resolve the explicit frame range in the command")
+                if job_bounds is None and re.search(
+                    r"(?:all|every|whole|entire)\s+(?:the\s+)?(?:frames?|video|task|sequence)",
+                    req.command_text,
+                    re.IGNORECASE,
+                ):
+                    raise ValueError("Cannot resolve all frames without authorized CVAT job bounds")
+                summary = raw_summary.strip()[:500]
                 planned_req = req.model_copy(update={"frame_start": chosen_start, "frame_end": chosen_end})
                 return InterpretedPlan(
                     action=chosen_action,
