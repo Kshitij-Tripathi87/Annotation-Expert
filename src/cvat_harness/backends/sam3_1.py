@@ -328,8 +328,8 @@ class Sam3Backend:
         box: tuple[int, int, int, int] | None = None,
         image_width: int | None = None,
         image_height: int | None = None,
-    ) -> dict[str, Any]:
-        """Add a text, point or box seed prompt to one frame in a video session."""
+    ) -> list[VideoMaskPrediction]:
+        """Add a seed prompt and return the materialized masks for that frame."""
         if session_id not in self._active_sessions:
             raise SamBackendError("Unknown or expired SAM 3.1 video session")
         if frame_index < 0:
@@ -374,7 +374,7 @@ class Sam3Backend:
         with self._lock:
             predictor = self._load_video_predictor()
             result = predictor.handle_request(request)
-        return self._normalise_video_output(result)
+        return list(self._normalise_video_output(result))
 
     def propagate_video(
         self,
