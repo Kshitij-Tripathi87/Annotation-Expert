@@ -416,7 +416,14 @@ class Orchestrator:
             self.queue.enqueue(
                 INFERENCE_QUEUE,
                 f"run:{run_id}",
-                {"organization_id": principal.organization_id, "run_id": run_id, "trace_id": trace_id},
+                {
+                    "organization_id": principal.organization_id,
+                    "project_id": req.project_id,
+                    "task_id": req.task_id,
+                    "job_id": req.job_id,
+                    "run_id": run_id,
+                    "trace_id": trace_id,
+                },
             )
         return self.get_run(principal, run_id)
 
