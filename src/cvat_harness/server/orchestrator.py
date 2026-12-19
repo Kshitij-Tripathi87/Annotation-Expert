@@ -383,7 +383,13 @@ class Orchestrator:
                     target=f"run:{run_id}",
                     result=initial_state.value,
                     trace_id=trace_id,
-                    detail_json={"task_id": req.task_id, "job_id": req.job_id, "plan_provenance": plan.provenance},
+                    detail_json={
+                        "task_id": req.task_id,
+                        "job_id": req.job_id,
+                        "plan_provenance": plan.provenance,
+                        "voice_language_code": req.voice_language_code,
+                        "voice_language_probability": req.voice_language_probability,
+                    },
                 )
             )
 
@@ -393,7 +399,13 @@ class Orchestrator:
             event_type="run_created",
             state=initial_state,
             trace_id=trace_id,
-            payload={"plan": plan.model_dump(), "source_digest": source_digest},
+            payload={
+                "plan": plan.model_dump(),
+                "source_digest": source_digest,
+                "input_source": req.input_source,
+                "voice_language_code": req.voice_language_code,
+                "voice_language_probability": req.voice_language_probability,
+            },
         )
         if initial_state == RunState.QUEUED:
             self.queue.enqueue(
