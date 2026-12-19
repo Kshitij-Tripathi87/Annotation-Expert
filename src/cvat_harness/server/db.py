@@ -20,7 +20,9 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     select,
+    text,
 )
+from contextlib import contextmanager
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -69,6 +71,22 @@ class Project(SaaSBase):
     organization_id: Mapped[str] = mapped_column(String(64), index=True)
     name: Mapped[str] = mapped_column(String(200))
     cvat_project_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class CvatJobRecord(SaaSBase):
+    __tablename__ = "pvh_cvat_job"
+    __table_args__ = (UniqueConstraint("organization_id", "task_id", "job_id", name="uq_cvat_job_org_task_job"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_id)
+    organization_id: Mapped[str] = mapped_column(String(64), index=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    task_id: Mapped[int] = mapped_column(Integer, index=True)
+    job_id: Mapped[int] = mapped_column(Integer, index=True)
+    display_name: Mapped[str] = mapped_column(String(200))
+    source_id: Mapped[str] = mapped_column(String(128), default="default")
+    frame_start: Mapped[int] = mapped_column(Integer, default=0)
+    frame_end: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
@@ -279,6 +297,7 @@ class AuditRecord(SaaSBase):
 
 RLS_TABLES: tuple[str, ...] = (
     "pvh_project",
+    "pvh_cvat_job",
     "pvh_cvat_connection",
     "pvh_project_policy",
     "pvh_run",
@@ -321,6 +340,16 @@ class SaaSDatabase:
 
     def create_all(self) -> None:
         SaaSBase.metadata.create_all(self.engine)
+
+    @contextmanager
+    def tenant_session(self, organization_id: str):
+        """Yield a transactional session bound to ``app.organization_id`` for PostgreSQL RLS."""
+        if not organization_id or not isinstance(organization_id, str):
+            raise ValueError("organization_id is required for tenant_session")
+        with self.Session.begin() as s:
+            if s.bind is not None and s.bind.dialect.name == "postgresql":
+                s.execute(text("SELECT set_config('app.organization_id', :org_id, true)"), {"org_id": organization_id})
+            yield s
 
     def list_audit(self, organization_id: str, limit: int = 200) -> list[AuditRecord]:
         with self.Session() as s:

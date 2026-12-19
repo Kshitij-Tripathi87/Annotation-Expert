@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from .agent_loop import AgentLoop, GatewayPlannerBackend, RuleBasedPlannerBackend
 from .auth import TokenAuthenticator
 from .db import SaaSDatabase
 from .events import EventLog
@@ -13,6 +14,8 @@ from .object_store import ObjectStore
 from .orchestrator import Orchestrator
 from .queue import WorkQueue
 from .secrets import SecretProvider
+from .specialists import build_default_dispatcher
+from .tool_dispatcher import ToolDispatcher
 from .writeback import WritebackService
 
 
@@ -29,6 +32,8 @@ class HostedService:
     adapter: Any
     writeback: WritebackService
     orchestrator: Orchestrator
+    dispatcher: ToolDispatcher | None = None
+    agent_loop: AgentLoop | None = None
 
 
 def build_hosted_service(
@@ -41,12 +46,19 @@ def build_hosted_service(
     secrets: SecretProvider,
     adapter: Any,
     model_gateway: ModelGateway | None = None,
+    dispatcher: ToolDispatcher | None = None,
+    agent_loop: AgentLoop | None = None,
 ) -> HostedService:
     db.create_all()
     events = EventLog(db)
     gateway = model_gateway or ModelGateway(model_registry, secrets=secrets)
     writeback = WritebackService(db, adapter)
     orchestrator = Orchestrator(db, queue, events, writeback, model_gateway=gateway)
+    active_dispatcher = dispatcher or build_default_dispatcher()
+    active_loop = agent_loop or AgentLoop(
+        active_dispatcher,
+        GatewayPlannerBackend(gateway, fallback=RuleBasedPlannerBackend()),
+    )
     return HostedService(
         db=db,
         auth=auth,
@@ -59,4 +71,6 @@ def build_hosted_service(
         adapter=adapter,
         writeback=writeback,
         orchestrator=orchestrator,
+        dispatcher=active_dispatcher,
+        agent_loop=active_loop,
     )

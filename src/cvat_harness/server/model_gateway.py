@@ -179,3 +179,59 @@ class ModelGateway:
             sem.release()
 
         raise ModelGatewayError(f"Model {art.model_id}:{art.version} call failed: {last_exc}") from last_exc
+
+    # ---- Typed specialist role execution methods (P1) ----
+    def describe_frame(self, organization_id: str, task_id: int, frame: int, *, trace_id: str, prompt: str = "") -> GatewayResult:
+        return self.chat_json(
+            ModelRole.CONTEXT_VLM,
+            organization_id,
+            [
+                {"role": "system", "content": "Return JSON: {description: str, visible_objects: [str]}."},
+                {"role": "user", "content": f"Task {task_id}, frame {frame}. {prompt}".strip()},
+            ],
+            trace_id=trace_id,
+        )
+
+    def detect(self, organization_id: str, task_id: int, frame: int, classes: list[str], *, trace_id: str) -> GatewayResult:
+        res = self.chat_json(
+            ModelRole.DETECTOR,
+            organization_id,
+            [
+                {"role": "system", "content": "Return JSON: {boxes: [{label, box:[x1,y1,x2,y2], score}]}."},
+                {"role": "user", "content": f"Detect {classes} on task {task_id}, frame {frame}."},
+            ],
+            trace_id=trace_id,
+        )
+        boxes = res.data.get("boxes")
+        if not isinstance(boxes, list):
+            raise ModelGatewayError("Detector response missing valid 'boxes' list")
+        return res
+
+    def verify(self, organization_id: str, candidate: dict[str, Any], *, trace_id: str) -> GatewayResult:
+        res = self.chat_json(
+            ModelRole.VERIFIER_VLM,
+            organization_id,
+            [
+                {"role": "system", "content": "Return JSON: {verdict: 'accept'|'review'|'reject', confidence: float, reason: str}."},
+                {"role": "user", "content": f"Verify candidate: {json.dumps(candidate)}"},
+            ],
+            trace_id=trace_id,
+        )
+        if res.data.get("verdict") not in ("accept", "review", "reject"):
+            raise ModelGatewayError("Verifier response returned invalid verdict")
+        return res
+
+    def embed(self, organization_id: str, label: str, *, trace_id: str) -> GatewayResult:
+        res = self.chat_json(
+            ModelRole.EMBEDDER,
+            organization_id,
+            [
+                {"role": "system", "content": "Return JSON: {vector: [float]}."},
+                {"role": "user", "content": f"Embed crop descriptor for class: {label}"},
+            ],
+            trace_id=trace_id,
+        )
+        vec = res.data.get("vector")
+        if not isinstance(vec, list) or not all(isinstance(v, (int, float)) for v in vec):
+            raise ModelGatewayError("Embedder response missing numeric 'vector'")
+        return res

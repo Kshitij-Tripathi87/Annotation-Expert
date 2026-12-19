@@ -133,22 +133,35 @@ class InMemoryWorkQueue:
 
 
 class RedisWorkQueue:
-    """Redis-backed queue adapter for hosted SaaS deployments (lazy redis import)."""
+    """Redis-backed queue with atomic enqueue, lease deadlines, and expired-lease recovery.
 
-    def __init__(self, redis_url: str, key_prefix: str = "pvh"):
-        import redis  # lazy optional dependency
+    Uses a sorted set ``processing`` keyed by message ID with lease expiry timestamps so
+    crashed workers' unacknowledged messages are automatically reclaimed.
+    """
 
-        self._r = redis.Redis.from_url(redis_url, decode_responses=True)
+    def __init__(self, redis_url: str, key_prefix: str = "pvh", *, client: Any | None = None):
+        if client is not None:
+            self._r = client
+        else:
+            import redis  # lazy optional dependency
+
+            self._r = redis.Redis.from_url(redis_url, decode_responses=True)
         self._prefix = key_prefix
 
     def _list_key(self, queue_name: str) -> str:
         return f"{self._prefix}:q:{queue_name}"
+
+    def _processing_key(self, queue_name: str) -> str:
+        return f"{self._prefix}:proc:{queue_name}"
 
     def _dedup_key(self, queue_name: str) -> str:
         return f"{self._prefix}:dedup:{queue_name}"
 
     def _msg_key(self, message_id: str) -> str:
         return f"{self._prefix}:msg:{message_id}"
+
+    def _attempts_key(self, message_id: str) -> str:
+        return f"{self._prefix}:att:{message_id}"
 
     def enqueue(self, queue_name: str, idempotency_key: str, payload: dict[str, Any]) -> str:
         existing = self._r.hget(self._dedup_key(queue_name), idempotency_key)
@@ -157,12 +170,37 @@ class RedisWorkQueue:
         mid = uuid.uuid4().hex
         if not self._r.hsetnx(self._dedup_key(queue_name), idempotency_key, mid):
             return self._r.hget(self._dedup_key(queue_name), idempotency_key)
-        body = json.dumps({"message_id": mid, "queue_name": queue_name, "idempotency_key": idempotency_key, "payload": payload})
-        self._r.set(self._msg_key(mid), body)
-        self._r.rpush(self._list_key(queue_name), mid)
+        body = json.dumps(
+            {
+                "message_id": mid,
+                "queue_name": queue_name,
+                "idempotency_key": idempotency_key,
+                "payload": payload,
+            }
+        )
+        pipe = self._r.pipeline()
+        pipe.set(self._msg_key(mid), body)
+        pipe.rpush(self._list_key(queue_name), mid)
+        pipe.execute()
         return mid
 
+    def reclaim_expired(self, queue_name: str, now: float | None = None) -> int:
+        """Move any message whose lease deadline has expired back to the pending queue."""
+        ts = time.time() if now is None else now
+        proc_key = self._processing_key(queue_name)
+        expired = self._r.zrangebyscore(proc_key, "-inf", ts)
+        reclaimed = 0
+        for mid in expired:
+            removed = self._r.zrem(proc_key, mid)
+            if removed:
+                self._r.delete(f"{self._prefix}:lease:{mid}")
+                self._r.rpush(self._list_key(queue_name), mid)
+                reclaimed += 1
+        return reclaimed
+
     def lease(self, queue_name: str, lease_seconds: float = 60.0) -> QueueMessage | None:
+        now = time.time()
+        self.reclaim_expired(queue_name, now=now)
         mid = self._r.lpop(self._list_key(queue_name))
         if not mid:
             return None
@@ -171,8 +209,13 @@ class RedisWorkQueue:
             return None
         data = json.loads(raw)
         lease_token = uuid.uuid4().hex
+        deadline = now + float(lease_seconds)
         fencing = int(self._r.incr(f"{self._prefix}:fencing"))
-        self._r.setex(f"{self._prefix}:lease:{mid}", int(lease_seconds), lease_token)
+        attempts = int(self._r.incr(self._attempts_key(mid)))
+        pipe = self._r.pipeline()
+        pipe.setex(f"{self._prefix}:lease:{mid}", max(1, int(lease_seconds)), lease_token)
+        pipe.zadd(self._processing_key(queue_name), {mid: deadline})
+        pipe.execute()
         return QueueMessage(
             message_id=mid,
             queue_name=queue_name,
@@ -180,15 +223,21 @@ class RedisWorkQueue:
             payload=data["payload"],
             lease_token=lease_token,
             fencing_number=fencing,
-            leased_until=time.time() + lease_seconds,
-            attempts=1,
+            leased_until=deadline,
+            attempts=attempts,
         )
 
     def ack(self, message_id: str, lease_token: str) -> bool:
         current = self._r.get(f"{self._prefix}:lease:{message_id}")
         if current != lease_token:
             return False
-        self._r.delete(f"{self._prefix}:lease:{message_id}", self._msg_key(message_id))
+        raw = self._r.get(self._msg_key(message_id))
+        pipe = self._r.pipeline()
+        pipe.delete(f"{self._prefix}:lease:{message_id}", self._msg_key(message_id), self._attempts_key(message_id))
+        if raw:
+            queue_name = json.loads(raw)["queue_name"]
+            pipe.zrem(self._processing_key(queue_name), message_id)
+        pipe.execute()
         return True
 
     def nack(self, message_id: str, lease_token: str, requeue: bool = True) -> bool:
@@ -196,8 +245,12 @@ class RedisWorkQueue:
         if current != lease_token:
             return False
         raw = self._r.get(self._msg_key(message_id))
-        self._r.delete(f"{self._prefix}:lease:{message_id}")
-        if requeue and raw:
-            data = json.loads(raw)
-            self._r.rpush(self._list_key(data["queue_name"]), message_id)
+        pipe = self._r.pipeline()
+        pipe.delete(f"{self._prefix}:lease:{message_id}")
+        if raw:
+            queue_name = json.loads(raw)["queue_name"]
+            pipe.zrem(self._processing_key(queue_name), message_id)
+            if requeue:
+                pipe.rpush(self._list_key(queue_name), message_id)
+        pipe.execute()
         return True

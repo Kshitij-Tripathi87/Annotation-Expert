@@ -3,10 +3,13 @@
 All protected routes require bearer authentication and enforce strict organization/project scope.
 """
 
-from typing import Annotated
+import time
+import uuid
+from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .auth import AuthError, Principal
@@ -15,12 +18,22 @@ from .contracts import (
     ChunkRejectRequest,
     Role,
     RunCreateRequest,
+    TERMINAL_STATES,
     TranscriptConfirmRequest,
 )
-from .db import GuidelineRecord, Project
+from .db import CvatJobRecord, GuidelineRecord, Project
 from .run_service import HostedService
 from .tenancy import TenantAccessError, enforce_project_scope, enforce_role
+from .tool_dispatcher import ToolExecutionContext
 from .writeback import WriteConflictError
+
+
+class AgentRunRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    goal: str = Field(min_length=1, max_length=500)
+    task_id: Optional[int] = Field(default=None, gt=0)
+    job_id: Optional[int] = Field(default=None, gt=0)
+    frame: Optional[int] = Field(default=None, ge=0)
 
 
 def create_hosted_app(service: HostedService) -> FastAPI:
@@ -64,17 +77,70 @@ def create_hosted_app(service: HostedService) -> FastAPI:
     @api.get("/v1/jobs")
     def list_jobs(principal: CurrentUser):
         with service.db.Session() as s:
-            rows = list(
+            proj_rows = list(
                 s.scalars(
                     select(Project).where(Project.organization_id == principal.organization_id)
                 ).all()
             )
-        allowed = [
+            job_rows = list(
+                s.scalars(
+                    select(CvatJobRecord).where(
+                        CvatJobRecord.organization_id == principal.organization_id,
+                        CvatJobRecord.enabled.is_(True),
+                    )
+                ).all()
+            )
+        allowed_projects = [
             {"project_id": p.id, "name": p.name, "cvat_project_id": p.cvat_project_id}
-            for p in rows
+            for p in proj_rows
             if principal.role == Role.ADMIN or p.id in principal.project_ids
         ]
-        return {"organization_id": principal.organization_id, "projects": allowed}
+        allowed_jobs = [
+            {
+                "id": j.id,
+                "project_id": j.project_id,
+                "task_id": j.task_id,
+                "job_id": j.job_id,
+                "display_name": j.display_name,
+                "source_id": j.source_id,
+                "frame_start": j.frame_start,
+                "frame_end": j.frame_end,
+            }
+            for j in job_rows
+            if principal.role == Role.ADMIN or j.project_id in principal.project_ids
+        ]
+        return {
+            "organization_id": principal.organization_id,
+            "projects": allowed_projects,
+            "jobs": allowed_jobs,
+        }
+
+    @api.get("/v1/agent/tools")
+    def list_agent_tools(principal: CurrentUser):
+        if service.dispatcher is None:
+            return {"tools": []}
+        return {"tools": service.dispatcher.list_for_agent()}
+
+    @api.post("/v1/agent/run")
+    def run_agent_loop(req: AgentRunRequest, principal: CurrentUser):
+        try:
+            enforce_project_scope(principal, principal.organization_id, req.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        if service.agent_loop is None:
+            raise HTTPException(status_code=503, detail="Agent loop is not configured")
+        trace_id = uuid.uuid4().hex
+        ctx = ToolExecutionContext(
+            organization_id=principal.organization_id,
+            project_id=req.project_id,
+            run_id=f"agent-{trace_id[:12]}",
+            trace_id=trace_id,
+            task_id=req.task_id,
+            job_id=req.job_id,
+            frame=req.frame,
+        )
+        return service.agent_loop.run(req.goal, ctx, principal).model_dump()
 
     @api.get("/v1/models")
     def list_models(principal: CurrentUser):
@@ -99,19 +165,37 @@ def create_hosted_app(service: HostedService) -> FastAPI:
         run_id: str,
         principal: CurrentUser,
         after: int = Query(default=0, ge=0),
+        follow: bool = Query(default=False),
+        poll_interval: float = Query(default=0.25, ge=0.01, le=5.0),
+        max_polls: int = Query(default=20, ge=1, le=1200),
     ):
         try:
             # Verify access before opening stream.
             service.orchestrator.get_run(principal, run_id)
         except (TenantAccessError, LookupError) as exc:
             raise _map_errors(exc) from None
-        envelopes = service.events.list_after(principal.organization_id, run_id, after_sequence=after)
 
         def generate():
-            for env in envelopes:
-                yield service.events.format_sse(env)
+            cursor = after
+            polls = 0
+            while True:
+                batch = service.events.list_after(principal.organization_id, run_id, after_sequence=cursor)
+                terminal = False
+                for env in batch:
+                    cursor = env.sequence
+                    yield service.events.format_sse(env)
+                    if env.state in TERMINAL_STATES:
+                        terminal = True
+                if not follow or terminal or polls >= max_polls:
+                    break
+                polls += 1
+                time.sleep(poll_interval)
 
-        return StreamingResponse(generate(), media_type="text/event-stream")
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @api.post("/v1/runs/{run_id}/transcript/confirm")
     def confirm_transcript(run_id: str, req: TranscriptConfirmRequest, principal: CurrentUser):

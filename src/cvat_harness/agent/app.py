@@ -65,6 +65,8 @@ def main(argv=None):
         from PySide6.QtWidgets import QApplication
         from ..desktop.api_client import HostedApiClient
         from ..desktop.auth import load_bearer_token
+        from ..desktop.controller import HostedHudController
+        from ..desktop.selection import CalibratedCanvas
         from ..desktop.settings import DesktopSettings
         from .ui import CanvasPicker, Hud, Overlay
         settings = DesktopSettings(server_url=a.server_url, token_env=a.token_env, supervised_only=True)
@@ -72,22 +74,25 @@ def main(argv=None):
         app = QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
         overlay, hud = Overlay(), Hud(settings.corner, supervised_only=True)
+        ctl = HostedHudController(client, hud, overlay)
         try:
-            identity = client.me()
-            hud.set_status(f"Connected to hosted service ({identity['organization_id']} · {identity['role']}).")
-        except Exception as exc:
-            hud.set_status(f"Hosted connection unavailable: {exc}")
+            ctl.connect()
+        except Exception:
+            pass
         picker = []
         def start_calibration():
             if picker:
                 return
             p = CanvasPicker()
             picker.append(p)
-            p.selected.connect(lambda rect: (overlay.set_canvas(rect), hud.set_status(
-                f"Canvas calibrated: {rect.x()},{rect.y()} {rect.width()}×{rect.height()}")))
-            p.canceled.connect(lambda: hud.set_status("Canvas calibration canceled."))
-            p.selected.connect(lambda _r: picker.clear())
-            p.canceled.connect(lambda: picker.clear())
+            def _on_selected(rect):
+                overlay.set_canvas(rect)
+                w = ctl.ctx.frame_width or rect.width()
+                h = ctl.ctx.frame_height or rect.height()
+                ctl.calibrate(CalibratedCanvas(rect.x(), rect.y(), rect.width(), rect.height()), w, h)
+                picker.clear()
+            p.selected.connect(_on_selected)
+            p.canceled.connect(lambda: (hud.set_status("Canvas calibration canceled."), picker.clear()))
             p.show_picker()
         hud.calibrate_clicked.connect(start_calibration)
         hud.summon()

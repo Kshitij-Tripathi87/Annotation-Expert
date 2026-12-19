@@ -279,8 +279,10 @@ class Hud(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setBrush(QColor(18, 22, 28, 240)); p.setPen(QPen(QColor(120, 220, 255, 140), 1))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
+        # Compact dark-teal translucent top-right capsule matching the visual reference.
+        p.setBrush(QColor(15, 29, 34, 232))
+        p.setPen(QPen(QColor(68, 224, 235, 165), 1.5))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 18, 18)
 
     # -- placement
     def place(self, screen_rect: Optional[QRect] = None) -> None:

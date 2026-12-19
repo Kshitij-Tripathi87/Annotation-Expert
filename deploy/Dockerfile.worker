@@ -3,4 +3,4 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install --no-cache-dir . psycopg[binary] redis boto3
-CMD ["python", "-c", "print('Start configured InferenceWorker loop with PVH_DATABASE_URL and PVH_REDIS_URL')"]
+CMD ["python", "-m", "cvat_harness.workers.run_worker"]
