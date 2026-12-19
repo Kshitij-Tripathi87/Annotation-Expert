@@ -317,6 +317,7 @@ class SqsWorkQueue:
             raise ValueError("CVAT-HARNESS SQS queues must be FIFO queues")
         self._queue_urls = dict(queue_urls)
         self._leased_queue_by_message: dict[str, str] = {}
+        self._leased_token_by_message: dict[str, str] = {}
         self._lock = threading.Lock()
         if client is not None:
             self._client = client
@@ -387,6 +388,7 @@ class SqsWorkQueue:
         deadline = time.time() + float(lease_seconds)
         with self._lock:
             self._leased_queue_by_message[message_id] = queue_name
+            self._leased_token_by_message[message_id] = receipt_handle
         return QueueMessage(
             message_id=message_id,
             queue_name=queue_name,
@@ -403,9 +405,15 @@ class SqsWorkQueue:
             queue_name = self._leased_queue_by_message.get(message_id)
         return self._queue_urls.get(queue_name) if queue_name else None
 
+    def _owns_lease(self, message_id: str, lease_token: str) -> bool:
+        with self._lock:
+            return self._leased_token_by_message.get(message_id) == lease_token
+
     def extend(self, message_id: str, lease_token: str, lease_seconds: float = 60.0) -> bool:
         if lease_seconds <= 0 or lease_seconds > 43200:
             raise ValueError("SQS visibility lease must be between 1 second and 12 hours")
+        if not self._owns_lease(message_id, lease_token):
+            return False
         queue_url = self._leased_url(message_id)
         if queue_url is None:
             return False
@@ -420,6 +428,8 @@ class SqsWorkQueue:
             return False
 
     def ack(self, message_id: str, lease_token: str) -> bool:
+        if not self._owns_lease(message_id, lease_token):
+            return False
         queue_url = self._leased_url(message_id)
         if queue_url is None:
             return False
@@ -428,10 +438,14 @@ class SqsWorkQueue:
         except Exception:
             return False
         with self._lock:
-            self._leased_queue_by_message.pop(message_id, None)
+            if self._leased_token_by_message.get(message_id) == lease_token:
+                self._leased_queue_by_message.pop(message_id, None)
+                self._leased_token_by_message.pop(message_id, None)
         return True
 
     def nack(self, message_id: str, lease_token: str, requeue: bool = True) -> bool:
+        if not self._owns_lease(message_id, lease_token):
+            return False
         queue_url = self._leased_url(message_id)
         if queue_url is None:
             return False
