@@ -211,16 +211,12 @@ class InterpretedPlan(StrictModel):
     write_mode: Literal["draft_after_approval"] = "draft_after_approval"
     model_id: str = "deterministic-fallback"
     model_version: str = "v1"
-    provenance: Literal["real_remote", "provisional_fallback", "deterministic_rules"] = "deterministic_rules"
+    provenance: Literal["real_remote", "provisional_fallback", "deterministic_rules", "local_model"] = "deterministic_rules"
 
     @model_validator(mode="after")
     def _range_ok(self) -> InterpretedPlan:
         if self.frame_end < self.frame_start:
             raise ValueError("frame_end must be >= frame_start")
-        if self.input_source == "typed" and (
-            self.voice_language_code is not None or self.voice_language_probability is not None
-        ):
-            raise ValueError("Voice metadata is only valid for voice-originated requests")
         return self
 
 
@@ -244,6 +240,10 @@ class RunCreateRequest(StrictModel):
     def _validate_range(self) -> RunCreateRequest:
         if self.frame_end < self.frame_start:
             raise ValueError("frame_end must be >= frame_start")
+        if self.input_source == "typed" and (
+            self.voice_language_code is not None or self.voice_language_probability is not None
+        ):
+            raise ValueError("Voice metadata is only valid for voice-originated requests")
         return self
 
 
