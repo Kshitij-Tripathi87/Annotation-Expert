@@ -254,6 +254,14 @@ def process_run_streaming(
                         track_state["mask_points"] = mask_points
                         track_state["mask_shape"] = list(mask.shape)
                     cur_tracks.append(track_state)
+
+            # Preserve unmatched tracks for at most two frames so brief occlusions or
+            # missed proposals can recover identity without keeping stale tracks forever.
+            for previous_index, previous in enumerate(prev_tracks):
+                if previous_index in used_previous_tracks:
+                    continue
+                if fi - int(previous.get("frame", fi - 3)) <= 2:
+                    cur_tracks.append(previous)
             prev_tracks = cur_tracks
 
         # Release frame chunk memory immediately before database commit.
