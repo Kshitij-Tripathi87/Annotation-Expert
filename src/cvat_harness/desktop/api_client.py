@@ -92,6 +92,28 @@ class HostedApiClient:
             )
             return self._unwrap(response)
 
+    def synthesize_voice(self, text: str, *, language_code: str) -> bytes:
+        """Request one short spoken plan summary from the authenticated hosted API."""
+        clean = text.strip()
+        if not clean or len(clean) > 600:
+            raise ValueError("Spoken response must contain between 1 and 600 characters")
+        with self._client() as c:
+            response = c.post(
+                "/v1/voice/speak",
+                json={"text": clean, "language_code": language_code},
+            )
+            if response.status_code >= 400:
+                try:
+                    detail = response.json().get("detail", response.text)
+                except Exception:
+                    detail = response.text
+                raise ApiClientError(response.status_code, str(detail))
+            if response.headers.get("content-type", "").split(";", 1)[0] != "audio/wav":
+                raise ApiClientError(502, "Hosted speech service returned an unexpected audio format")
+            if not response.content.startswith(b"RIFF") or len(response.content) > 5_000_000:
+                raise ApiClientError(502, "Hosted speech service returned invalid audio")
+            return response.content
+
     def create_run(self, req: RunCreateRequest, *, auto_confirm: bool = True) -> dict[str, Any]:
         with self._client() as c:
             return self._unwrap(
