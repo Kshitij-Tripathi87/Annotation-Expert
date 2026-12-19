@@ -350,8 +350,7 @@ class Hud(QWidget):
                          f"conf {t['mean_confidence']:.2f}" + (f"  review {t['review']}" if t["review"] else ""))
         if len(info["tracks"]) > 5:
             lines.append(f"…and {len(info['tracks']) - 5} more tracks")
-        return "
-".join(lines)
+        return "\n".join(lines)
 
     def show_chunk_ask(self, info: dict):
         self._ask_kind = "chunk"
