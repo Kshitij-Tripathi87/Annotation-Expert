@@ -90,7 +90,12 @@ class Orchestrator:
                             "content": (
                                 "Return one JSON object with keys action ('track_selected_part' or "
                                 "'annotate_range') and summary (short plain-language sentence). "
-                                "Never invent tools, task IDs, or write permissions."
+                                "The user's command may be in any language or code-mixed (for example Hindi-English, "
+                                "Kannada-English, Tamil-English). Understand the operational intent directly; do not "
+                                "require English translation. Preserve exact class names, IDs, frame numbers, directions, "
+                                "negations, and uncertainty. If the command is ambiguous, describe only what is grounded "
+                                "in the supplied context and do not invent missing scope. Never invent tools, task IDs, "
+                                "frame bounds, classes, or write permissions."
                             ),
                         },
                         {
@@ -174,8 +179,25 @@ class Orchestrator:
                 return self.get_run(principal, existing.id)
 
         trace_id = uuid.uuid4().hex
-        plan = self.build_plan(organization_id=principal.organization_id, req=req, trace_id=trace_id)
         needs_transcript_review = req.input_source == "voice_confirmed"
+        if needs_transcript_review:
+            # Do not send unconfirmed ASR output to the planner. Planning starts only after correction.
+            action = "track_selected_part" if req.selection is not None else "annotate_range"
+            plan = InterpretedPlan(
+                action=action,
+                task_id=req.task_id,
+                job_id=req.job_id,
+                frame_start=req.frame_start,
+                frame_end=req.frame_end,
+                classes=req.classes,
+                summary="Waiting for the user to confirm the recognized voice command.",
+                steps=self._default_steps(action, req),
+                model_id="awaiting-transcript-confirmation",
+                model_version="v1",
+                provenance="deterministic_rules",
+            )
+        else:
+            plan = self.build_plan(organization_id=principal.organization_id, req=req, trace_id=trace_id)
         initial_state = (
             RunState.QUEUED
             if (auto_confirm and not needs_transcript_review)
@@ -246,6 +268,7 @@ class Orchestrator:
         return self.get_run(principal, run_id)
 
     def confirm_transcript(self, principal: Principal, run_id: str, corrected_text: str) -> dict[str, Any]:
+        # Persist the user's correction and snapshot the run inputs while it is still gated.
         with self.db.Session.begin() as s:
             run = s.get(HostedRun, run_id)
             if run is None:
@@ -256,19 +279,43 @@ class Orchestrator:
                 raise ValueError(f"Run is in state {run.status}, not TRANSCRIPT_REVIEW")
             run.command_text = corrected_text.strip()
             run.transcript_confirmed = True
+            trace_id = run.trace_id
+            org_id = run.organization_id
+            req = RunCreateRequest(
+                project_id=run.project_id,
+                task_id=run.task_id,
+                job_id=run.job_id,
+                frame_start=run.frame_start,
+                frame_end=run.frame_end,
+                command_text=run.command_text,
+                input_source="voice_confirmed",
+                selection=run.selection_json,
+                classes=run.classes_json or [],
+                chunk_frames=run.chunk_frames,
+                idempotency_key=run.idempotency_key,
+                context_source=run.context_source,
+            )
+
+        # The planner sees only the human-confirmed transcript. No execution is queued here.
+        plan = self.build_plan(organization_id=org_id, req=req, trace_id=trace_id)
+        with self.db.Session.begin() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            if RunState(run.status) != RunState.TRANSCRIPT_REVIEW:
+                raise ValueError(f"Run changed state during transcript planning: {run.status}")
+            run.plan_json = plan.model_dump()
             validate_transition(RunState.TRANSCRIPT_REVIEW, RunState.PLAN_GENERATION)
             validate_transition(RunState.PLAN_GENERATION, RunState.PLAN_VALIDATION)
             validate_transition(RunState.PLAN_VALIDATION, RunState.USER_CONFIRMATION)
             run.status = RunState.USER_CONFIRMATION.value
-            trace_id = run.trace_id
-            org_id = run.organization_id
         self.events.append(
             organization_id=org_id,
             run_id=run_id,
             event_type="transcript_confirmed",
             state=RunState.USER_CONFIRMATION,
             trace_id=trace_id,
-            payload={"transcript": corrected_text.strip()},
+            payload={"transcript": corrected_text.strip(), "plan": plan.model_dump()},
         )
         return self.get_run(principal, run_id)
 
