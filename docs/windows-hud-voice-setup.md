@@ -27,7 +27,7 @@ Audio is sent over authenticated HTTPS to `POST /v1/voice/transcribe`, processed
 speech provider, and not written to the API's disk or object store. This is a deliberate cloud
 processing path: the audio does leave the workstation and is sent to the hosted API/provider.
 
-The initial provider adapter is Sarvam Saaras v4, with `codemix` mode by default and CVAT terms
+The initial input provider adapter is Sarvam Saaras v4, with `codemix` mode by default and CVAT terms
 sent as keyterm hints. Saaras v4 documents 22 Indic languages plus Global/Indian English,
 automatic language detection, code-mixing and keyterm prompting. Its synchronous REST path
 supports audio up to 30 seconds; this application caps recording at 12 seconds. See the
@@ -39,11 +39,20 @@ image does this automatically). Configure the provider key only in the server se
 
 ```dotenv
 SARVAM_API_KEY=<secret-from-provider-dashboard>
+SARVAM_TTS_SPEAKER_HI_IN=shubh_enhi_ads
+SARVAM_TTS_SPEAKER_EN_IN=shubh_enhi_ads
+# For other Bulbul-supported languages, configure a speaker verified for that language:
+SARVAM_TTS_SPEAKER_KN_IN=<verified-kannada-speaker-id>
+SARVAM_TTS_SPEAKER_TA_IN=<verified-tamil-speaker-id>
 ```
 
 Do not put this key in the Windows environment, client config, chat, or Git. The API registers
-the Saaras model only when this server variable exists. Check `GET /v1/voice/status` using an
-authenticated annotator token; the HUD disables the microphone when the service is unavailable.
+Saaras and Bulbul models only when this server variable exists. The Bulbul v4 Flash REST API supports
+11 documented Indian-language codes and requires an explicit speaker ID valid for the chosen model.
+Check `GET /v1/voice/status` using an authenticated annotator token; it reports both ASR readiness
+and the exact TTS languages with configured speakers. The HUD disables hosted microphone input when
+ASR is unavailable. The default speaker should be verified with representative speakers before
+customer rollout.
 
 **Optional local fallback.** To run Faster-Whisper locally, provision a model through your
 approved workstation process and set:
@@ -109,11 +118,17 @@ Do not paste tokens into chat, commit them, or place CVAT PATs or browser cookie
 6. The same specialist tools, tenant/project checks, limits, evidence and chunk review gates
    apply as for typed commands. Agents cannot approve, write or undo annotations themselves.
 
-The current input path is push-to-talk, capped at 12 seconds and a 2 MB WAV request. Short commands
-are the target; longer instructions should be split into turns. Raw audio is not persisted, but
-the confirmed transcript and run metadata are stored as normal run/audit data. The hosted provider
-processes the audio according to its own service terms and retention policy; review those terms
-before using customer-confidential audio.
+The current input path is push-to-talk, capped at 12 seconds and a 2 MB WAV request. The voice
+agent speaks one short plan summary after transcript and plan confirmation, using Bulbul v4 Flash
+and a speaker configured for the detected language. Playback is asynchronous; text remains visible
+in the HUD. TTS is skipped unless the planner produced a real remote interpretation and a speaker
+is configured for that language.
+
+Short commands are the target; longer instructions should be split into turns. Raw audio is not
+persisted by the harness, but is sent to the hosted API/provider over authenticated HTTPS. The
+confirmed transcript, language metadata and run metadata are stored as normal run/audit data. The
+hosted provider processes audio according to its own service terms and retention policy; review
+those terms before using customer-confidential audio.
 
 ## 6. What is not yet qualified
 
