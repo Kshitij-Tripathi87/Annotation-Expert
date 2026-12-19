@@ -100,18 +100,19 @@ class Orchestrator:
                         {
                             "role": "system",
                             "content": (
-                                "Return one JSON object with keys action ('track_selected_part' or "
-                                "'annotate_range'), summary, frame_start, and frame_end. "
+                                "Return one JSON object with keys action, summary, scope_kind, frame_start, and frame_end. "
+                                "action must be track_selected_part or annotate_range. summary must be one short sentence "
+                                "in the same language or natural code-mixed style as the confirmed user command. "
                                 "scope_kind must be current_context, frame_range, entire_job, or ambiguous. "
-                                "code-mixed style as the confirmed user command. frame_start and frame_end must both be "
-                                "integers for an explicit requested range, or both null when the user did not specify "
-                                "a range. If the user says all/entire job, use the authorized job bounds provided. "
-                                "The user's command may be in any language or code-mixed (for example Hindi-English, "
-                                "Kannada-English, Tamil-English). Understand the operational intent directly; do not "
-                                "require English translation. Preserve exact CVAT terminology, project label names, IDs, "
-                                "frame numbers, directions, negations, and uncertainty. If the command is ambiguous, "
-                                "do not invent missing scope: use scope_kind ambiguous and null range bounds. ""Never invent tools, task IDs, "
-                                "frame bounds, classes, or write permissions."
+                                "For frame_range, return both integer frame_start and frame_end. For entire_job, return "
+                                "the exact authorized job bounds supplied below. For current_context or ambiguous, "
+                                "return null for both frame bounds. If the task, target, or scope is ambiguous, use "
+                                "scope_kind ambiguous; do not guess. "
+                                "The command may be in any language or code-mixed (Hindi-English, Kannada-English, "
+                                "Tamil-English, and others). Understand intent directly without requiring English "
+                                "translation. Preserve CVAT terminology, project label names, IDs, frame numbers, "
+                                "directions, negations, and uncertainty. Never invent tools, task IDs, frame bounds, "
+                                "classes, permissions, or an action the system cannot perform."
                             ),
                         },
                         {
