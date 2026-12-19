@@ -5,6 +5,8 @@ The initial provider adapter uses the official Sarvam Python SDK with a REST fal
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import io
 import time
@@ -137,6 +139,71 @@ class VoiceGateway:
         )
 
 
+    def synthesize(
+        self,
+        organization_id: str,
+        text: str,
+        *,
+        language_code: str,
+        speaker: str,
+    ) -> tuple[bytes, str, str, float]:
+        """Synthesize a short response to WAV bytes; audio is returned, never persisted."""
+        clean_text = text.strip()
+        if not clean_text or len(clean_text) > 600:
+            raise VoiceGatewayError("Speech response must contain between 1 and 600 characters")
+        supported_languages = {
+            "hi-IN", "en-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN",
+            "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN",
+        }
+        if language_code not in supported_languages:
+            raise VoiceGatewayError("Spoken response is not enabled for this detected language")
+        if not speaker or len(speaker) > 80:
+            raise VoiceGatewayError("A valid configured TTS speaker is required")
+
+        artifact = self.registry.resolve_role(ModelRole.SPEECH_TTS, organization_id)
+        if artifact is None or artifact.status != "approved":
+            raise VoiceGatewayError("No approved speech synthesis model is configured")
+        if artifact.architecture != "sarvam_bulbul_v4_flash":
+            raise VoiceGatewayError("The registered speech synthesis model is not supported by this adapter")
+
+        api_key = self.secrets.get_secret(artifact.api_key_ref)
+        started = time.perf_counter()
+        try:
+            from sarvamai import SarvamAI
+
+            client = SarvamAI(
+                api_subscription_key=api_key,
+                timeout=artifact.timeout_seconds,
+            )
+            response = client.text_to_speech.convert(
+                text=clean_text,
+                language_code=language_code,
+                model="bulbul:v4-flash",
+                speaker=speaker,
+                speech_sample_rate=22050,
+                output_audio_codec="wav",
+            )
+            audios = self._field(response, "audios", [])
+            if not isinstance(audios, (list, tuple)) or not audios:
+                raise VoiceGatewayError("Speech provider returned no audio")
+            try:
+                audio_bytes = base64.b64decode(str(audios[0]), validate=True)
+            except (ValueError, binascii.Error):
+                raise VoiceGatewayError("Speech provider returned invalid audio encoding") from None
+        except VoiceGatewayError:
+            raise
+        except Exception as exc:
+            raise VoiceGatewayError(f"Speech synthesis request failed ({type(exc).__name__})") from None
+        if not audio_bytes or len(audio_bytes) > 5_000_000 or not audio_bytes.startswith(b"RIFF"):
+            raise VoiceGatewayError("Speech provider returned invalid or oversized WAV audio")
+        return (
+            audio_bytes,
+            artifact.model_id,
+            artifact.version,
+            round((time.perf_counter() - started) * 1000.0, 2),
+        )
+
+
 def sarvam_saaras_artifact() -> ModelArtifact:
     """Pinned external-model contract digest; this hashes the API contract, not remote weights."""
     model_id, version = "sarvam-saaras", "saaras:v4"
@@ -153,6 +220,27 @@ def sarvam_saaras_artifact() -> ModelArtifact:
         endpoint_url="https://api.sarvam.ai",
         api_key_ref="env://SARVAM_API_KEY",
         max_concurrency=8,
+        timeout_seconds=25.0,
+        status="approved",
+    )
+
+
+def sarvam_bulbul_artifact() -> ModelArtifact:
+    """Managed TTS API contract; digest identifies the pinned provider/model contract."""
+    model_id, version = "sarvam-bulbul", "bulbul:v4-flash"
+    digest = hashlib.sha256(b"sarvam.ai|bulbul:v4-flash|text-to-speech|contract-2026-12").hexdigest()
+    return ModelArtifact(
+        model_id=model_id,
+        version=version,
+        role=ModelRole.SPEECH_TTS,
+        sha256_digest=digest,
+        architecture="sarvam_bulbul_v4_flash",
+        modality="text_to_audio",
+        license="managed-provider-api-terms",
+        provenance="sarvam-managed-api",
+        endpoint_url="https://api.sarvam.ai",
+        api_key_ref="env://SARVAM_API_KEY",
+        max_concurrency=4,
         timeout_seconds=25.0,
         status="approved",
     )
