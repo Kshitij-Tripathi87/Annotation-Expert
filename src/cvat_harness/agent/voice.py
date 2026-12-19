@@ -150,34 +150,48 @@ class PushToTalkVoice:
                 pass
 
     def start(self) -> None:
-        """Open the microphone and begin recording while PTT is held."""
+        """Open the microphone and begin recording while PTT is held.
+
+        Starts the audio stream outside ``self._lock`` so backends that fire the
+        callback synchronously inside ``stream.start()`` never deadlock.
+        """
         sd = self._sounddevice()
         with self._lock:
             if self._recording:
-                return
+                raise RuntimeError("Push-to-talk recording already active")
             self._chunks = []
             self._cancelled = False
             self._current_level = 0.0
-        try:
-            stream = sd.InputStream(
-                samplerate=self.sample_rate,
-                channels=1,
-                dtype="float32",
-                device=self.input_device,
-                callback=self._audio_callback,
-            )
-            stream.start()
-        except Exception as exc:
-            raise VoiceDeviceError(f"Microphone unavailable: {exc}") from exc
-
-        with self._lock:
+            try:
+                stream = sd.InputStream(
+                    samplerate=self.sample_rate,
+                    channels=1,
+                    dtype="float32",
+                    device=self.input_device,
+                    callback=self._audio_callback,
+                )
+            except Exception as exc:
+                raise VoiceDeviceError(f"Microphone unavailable: {exc}") from exc
             self._stream = stream
             self._recording = True
             self._started_at = time.monotonic()
-            timer = threading.Timer(self.max_seconds, self._on_max_duration)
-            timer.daemon = True
-            self._max_timer = timer
-            timer.start()
+
+        # Start outside the lock to prevent callback deadlock.
+        try:
+            stream.start()
+        except Exception as exc:
+            with self._lock:
+                self._stream = None
+                self._recording = False
+                self._chunks = []
+            raise VoiceDeviceError(f"Microphone unavailable: {exc}") from exc
+
+        with self._lock:
+            if self._recording and self._stream is stream:
+                timer = threading.Timer(self.max_seconds, self._on_max_duration)
+                timer.daemon = True
+                self._max_timer = timer
+                timer.start()
 
     def _on_max_duration(self) -> None:
         self._close_stream()
@@ -271,7 +285,7 @@ class PushToTalkVoice:
 
 
 class VoiceInput:
-    """Legacy one-shot helper preserved for compatibility with existing callers."""
+    """Backward-compatible wrapper supporting both one-shot and held PTT lifecycles."""
 
     def __init__(
         self,
@@ -290,6 +304,26 @@ class VoiceInput:
             local_files_only=local_files_only,
         )
         self.language, self.sr = language, sample_rate
+        self._ptt = PushToTalkVoice(
+            model_size=model_size,
+            device=device,
+            compute_type=compute_type,
+            language=language or "en",
+            sample_rate=sample_rate,
+            local_files_only=local_files_only,
+            model_factory=lambda: self.model,
+        )
+
+    def start_recording(self) -> None:
+        self._ptt.start()
+
+    def stop_recording(self) -> str:
+        if not self._ptt.is_recording:
+            return ""
+        audio = self._ptt.stop()
+        if audio.size == 0:
+            return ""
+        return self._ptt.transcribe(audio)
 
     def record(self, max_seconds: float = 10.0, silence_seconds: float = 1.0, threshold: float = 0.01) -> np.ndarray:
         sd = _load_sounddevice()
