@@ -51,9 +51,9 @@ class VoiceInput:
 
             def callback(indata, _frames, _time_info, status):
                 if status:
-                    # Preserve audio but surface device overflow/underflow in the
-                    # resulting transcript status at the controller boundary.
-                    pass
+                    # Device status is not safe to treat as transcript content. The
+                    # sample-count bound still applies; a future UI can surface a
+                    # separate microphone health event without exposing device details.
                 with self._lock:
                     if self._stream is not None:
                         remaining = max(int(self.max_seconds * self.sr) - self._captured_samples, 0)
@@ -75,6 +75,11 @@ class VoiceInput:
             with self._lock:
                 self._stream = None
                 self._chunks = []
+                self._captured_samples = 0
+            try:
+                stream.close()
+            except Exception:
+                pass
             raise
 
     def _stop_capture(self) -> np.ndarray:
