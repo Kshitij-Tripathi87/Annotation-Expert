@@ -24,7 +24,9 @@ from .selection import CalibratedCanvas, screen_rect_to_image_box
 class HostedHudController(QObject):
     """Drives ``Hud`` and click-through ``Overlay`` strictly from hosted server state."""
 
-    state_changed = Signal(str)\n    voice_ready = Signal(str)\n    voice_error = Signal(str)
+    state_changed = Signal(str)
+    voice_ready = Signal(str)
+    voice_error = Signal(str)
     voice_output_error = Signal(str)
 
     def __init__(self, client: HostedApiClient, hud: Any, overlay: Any, voice: Any = None):
@@ -49,8 +51,12 @@ class HostedHudController(QObject):
         hud.chunk_answered.connect(self._on_chunk_decision)
         hud.stop_clicked.connect(self.stop_run)
         hud.undo_clicked.connect(self.undo_run)
-        hud.mic_pressed.connect(self._start_ptt)\n        hud.mic_released.connect(self._stop_ptt)\n        self.voice_ready.connect(self._on_voice_ready)\n        self.voice_error.connect(self._on_voice_error)
-        self.voice_output_error.connect(self._on_voice_output_error)\n        self._ptt_active = False
+        hud.mic_pressed.connect(self._start_ptt)
+        hud.mic_released.connect(self._stop_ptt)
+        self.voice_ready.connect(self._on_voice_ready)
+        self.voice_error.connect(self._on_voice_error)
+        self.voice_output_error.connect(self._on_voice_output_error)
+        self._ptt_active = False
         if voice is None and hasattr(hud, "btn_mic"):
             hud.btn_mic.setEnabled(False)
             hud.btn_mic.setToolTip("Voice not configured on this workstation")
