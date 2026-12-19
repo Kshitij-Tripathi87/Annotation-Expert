@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import secrets
+
+import httpx
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -26,6 +28,27 @@ from cvat_harness.server.object_store import LocalObjectStore
 from cvat_harness.server.queue import InMemoryWorkQueue
 from cvat_harness.server.run_service import build_hosted_service
 from cvat_harness.server.secrets import EnvSecretProvider
+
+class _SyncTestClientTransport(httpx.BaseTransport):
+    """Adapt Starlette's synchronous TestClient to the desktop client's sync HTTPX API."""
+
+    def __init__(self, test_client: TestClient):
+        self.test_client = test_client
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        response = self.test_client.request(
+            request.method,
+            str(request.url),
+            headers=dict(request.headers),
+            content=request.read(),
+        )
+        return httpx.Response(
+            status_code=response.status_code,
+            headers=response.headers,
+            content=response.content,
+            request=request,
+        )
+
 
 
 def test_calibrated_screen_to_image_mapping_handles_letterboxing():
@@ -70,8 +93,8 @@ def test_hosted_api_client_connects_to_fastapi_service(tmp_path: Path):
     test_client = TestClient(asgi_app)
 
     settings = DesktopSettings(server_url="http://127.0.0.1:8080", supervised_only=True)
-    # Reuse TestClient's transport so the thin desktop client exercises real FastAPI serialization.
-    client = HostedApiClient(settings, tok, transport=test_client._transport)
+    # Bridge through TestClient while retaining real FastAPI serialization.
+    client = HostedApiClient(settings, tok, transport=_SyncTestClientTransport(test_client))
     me = client.me()
     assert me["organization_id"] == "org-d"
     created = client.create_run(
