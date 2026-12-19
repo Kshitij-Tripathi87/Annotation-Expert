@@ -406,7 +406,8 @@ class Controller(QObject):
         hud.answered.connect(self._set_answer)
         hud.chunk_answered.connect(self._set_chunk_answer)
         hud.stop_clicked.connect(self._stop)
-        hud.mic_clicked.connect(self.listen)
+        hud.mic_pressed.connect(self.start_ptt)
+        hud.mic_released.connect(self.stop_ptt)
         if voice is None:
             hud.btn_mic.setEnabled(False); hud.btn_mic.setToolTip("Voice not enabled in agent.yaml")
 
@@ -459,6 +460,32 @@ class Controller(QObject):
             self.session.handle(text, mode)
         finally:
             self.event.emit(type("E", (), {"kind": "idle", "data": {}})())
+
+    def start_ptt(self):
+        if not self.voice:
+            return
+        try:
+            self.voice.start_recording()
+            self.hud.btn_mic.setText("Listening…")
+            self.hud.set_status("Listening locally. Release to review the transcript.")
+        except Exception as exc:
+            self.hud.set_status(f"Microphone unavailable: {exc}")
+
+    def stop_ptt(self):
+        if not self.voice:
+            return
+        self.hud.btn_mic.setText("Hold to speak")
+        self.hud.set_status("Transcribing locally…")
+        def finish():
+            try:
+                text = self.voice.stop_recording()
+                if text and text.strip():
+                    self.text_signal.emit(text.strip())
+                else:
+                    self.event.emit(type("E", (), {"kind": "say", "data": {"text": "No speech detected."}})())
+            except Exception as exc:
+                self.event.emit(type("E", (), {"kind": "error", "data": {"message": f"Voice input failed: {exc}"}})())
+        threading.Thread(target=finish, name="pvh-local-voice", daemon=True).start()
 
     def listen(self):
         if not self.voice:
