@@ -66,6 +66,32 @@ class HostedApiClient:
         with self._client() as c:
             return self._unwrap(c.get("/v1/jobs"))
 
+    def voice_status(self) -> dict[str, Any]:
+        with self._client() as c:
+            return self._unwrap(c.get("/v1/voice/status"))
+
+    def transcribe_voice(
+        self,
+        wav_audio: bytes,
+        *,
+        mode: str = "codemix",
+        keyterms: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Send bounded in-memory WAV audio to the hosted ASR provider over TLS."""
+        if not wav_audio or len(wav_audio) > 2_000_000:
+            raise ValueError("Voice payload must be between 1 byte and 2 MB")
+        params: dict[str, Any] = {"mode": mode}
+        if keyterms:
+            params["keyterms"] = keyterms[:50]
+        with self._client() as c:
+            response = c.post(
+                "/v1/voice/transcribe",
+                params=params,
+                content=wav_audio,
+                headers={"Content-Type": "audio/wav"},
+            )
+            return self._unwrap(response)
+
     def create_run(self, req: RunCreateRequest, *, auto_confirm: bool = True) -> dict[str, Any]:
         with self._client() as c:
             return self._unwrap(
