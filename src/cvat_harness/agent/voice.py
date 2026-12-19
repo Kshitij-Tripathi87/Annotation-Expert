@@ -51,10 +51,9 @@ class VoiceInput:
 
             def callback(indata, _frames, _time_info, status):
                 if status:
-                    # Device status is not safe to treat as transcript content. The
-                    # sample-count bound still applies; a future UI can surface a
-                    # separate microphone health event without exposing device details.
-                with self._lock:
+                # Ignore device status flags without exposing device-specific metadata.
+                pass
+            with self._lock:
                     if self._stream is not None:
                         remaining = max(int(self.max_seconds * self.sr) - self._captured_samples, 0)
                         if remaining:
