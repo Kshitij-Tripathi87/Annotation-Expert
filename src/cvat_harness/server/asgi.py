@@ -7,10 +7,10 @@ from __future__ import annotations
 import os
 import re
 
-from ..cvat_adapter import MockCVAT
 from .app import create_hosted_app
 from .auth import TokenAuthenticator
 from .db import SaaSDatabase
+from .connection_factory import ConnectionFactory
 from .model_registry import ModelArtifact, ModelRegistry
 from .contracts import ModelRole
 from .voice import sarvam_bulbul_artifact, sarvam_saaras_artifact
@@ -67,14 +67,17 @@ def build_app_from_env():
                 allowed_orgs=allowed_orgs,
             )
         )
+    secrets = EnvSecretProvider()
+    connections = ConnectionFactory(db, secrets)
     service = build_hosted_service(
         db=db,
         auth=TokenAuthenticator(),
         queue=queue,
         object_store=object_store,
         model_registry=model_registry,
-        secrets=EnvSecretProvider(),
-        adapter=MockCVAT(),
+        secrets=secrets,
+        adapter=None,
+        adapter_resolver=connections.get_adapter,
     )
     return create_hosted_app(service)
 
