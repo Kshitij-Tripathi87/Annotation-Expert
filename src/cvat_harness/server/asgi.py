@@ -13,7 +13,7 @@ from .auth import TokenAuthenticator
 from .db import SaaSDatabase
 from .model_registry import ModelArtifact, ModelRegistry
 from .contracts import ModelRole
-from .voice import sarvam_saaras_artifact
+from .voice import sarvam_bulbul_artifact, sarvam_saaras_artifact
 from .object_store import LocalObjectStore, S3ObjectStore
 from .queue import InMemoryWorkQueue, RedisWorkQueue
 from .run_service import build_hosted_service
@@ -35,6 +35,7 @@ def build_app_from_env():
     # Provider keys remain server-side. Register the managed ASR model only when configured.
     if os.environ.get("SARVAM_API_KEY"):
         model_registry.register(sarvam_saaras_artifact())
+        model_registry.register(sarvam_bulbul_artifact())
 
     # Multilingual task interpretation requires an explicitly pinned planner endpoint.
     # ModelGateway expects an OpenAI-compatible /chat/completions API.
