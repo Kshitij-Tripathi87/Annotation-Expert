@@ -24,6 +24,16 @@ def make_test_wav(duration_seconds: float = 0.01, sample_rate: int = 16000) -> b
     return buffer.getvalue()
 
 
+def make_tts_wav() -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(22050)
+        wav.writeframes(b"\\x00\\x00" * 220)
+    return buffer.getvalue()
+
+
 def install_fake_sarvam(monkeypatch, transcript="இந்த பொருளை track செய்"):
     class FakeSpeechToText:
         def transcribe(self, *, file, model, mode, keyterms):
@@ -85,7 +95,7 @@ def test_saaras_gateway_rejects_oversized_audio_before_provider_call():
 
 
 def test_bulbul_gateway_returns_decoded_wav_without_writing_file(monkeypatch):
-    wav = b"RIFF" + b"fake-wav-audio"
+    wav = make_tts_wav()
 
     class FakeTTS:
         def convert(self, *, text, language_code, model, speaker, speech_sample_rate, output_audio_codec):
@@ -140,3 +150,28 @@ def test_saaras_gateway_rejects_wrong_sample_rate_before_provider_call():
     gateway = VoiceGateway(ModelRegistry(), EnvSecretProvider({}))
     with pytest.raises(VoiceGatewayError, match="16 kHz"):
         gateway.transcribe("org-1", make_test_wav(sample_rate=8000))
+
+
+def test_bulbul_gateway_rejects_malformed_wav_from_provider(monkeypatch):
+    class FakeTTS:
+        def convert(self, **kwargs):
+            return types.SimpleNamespace(audios=[base64.b64encode(b"RIFFbroken").decode("ascii")])
+
+    class FakeSarvamAI:
+        def __init__(self, *, api_subscription_key, timeout):
+            self.text_to_speech = FakeTTS()
+
+    module = types.ModuleType("sarvamai")
+    module.SarvamAI = FakeSarvamAI
+    monkeypatch.setitem(sys.modules, "sarvamai", module)
+
+    registry = ModelRegistry()
+    registry.register(sarvam_bulbul_artifact())
+    gateway = VoiceGateway(registry, EnvSecretProvider({"SARVAM_API_KEY": "server-secret"}))
+    with pytest.raises(VoiceGatewayError, match="malformed WAV"):
+        gateway.synthesize(
+            "org-1",
+            "Plan ready",
+            language_code="hi-IN",
+            speaker="speaker-hi",
+        )
