@@ -54,6 +54,10 @@ def main(argv=None):
     ap.add_argument("--agent-config", default=None,
                     help="agent YAML (defaults to the bundled config)")
     ap.add_argument("--demo", action="store_true", help="use a built-in synthetic task, no CVAT needed")
+    ap.add_argument("--ui-preview", action="store_true",
+                    help="render the actual Qt HUD with clearly labeled SIMULATED PREVIEW context")
+    ap.add_argument("--screenshot", default=None,
+                    help="save a PNG screenshot of the HUD in --ui-preview mode and exit")
     ap.add_argument("--server-url", default=None,
                     help="connect the thin Windows HUD to the hosted SaaS backend URL (HTTPS or loopback)")
     ap.add_argument("--token-env", default="PVH_USER_TOKEN",
@@ -61,24 +65,92 @@ def main(argv=None):
     ap.add_argument("--demo-frames", type=int, default=None,
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
-    if a.server_url:
+    if a.ui_preview:
         from PySide6.QtWidgets import QApplication
+        from ..desktop.user_settings import load_user_settings
+        from .ui import Hud
+        user_cfg = load_user_settings()
+        app = QApplication.instance() or QApplication(sys.argv)
+        hud = Hud(user_cfg.window.corner, width=user_cfg.window.width, supervised_only=True)
+        hud.set_preview_mode(True)
+        hud.context.setText("SIMULATED · Industrial inspection · Task 2845121 · Job 4840523 · Frame 11/2,048")
+        hud.set_status("Ready to track · Selected object · Starting frame 11")
+        hud.set_plan([
+            {"describe": "Perception"}, {"describe": "Detection"},
+            {"describe": "Verification"}, {"describe": "Tracking"}, {"describe": "Chunk review"},
+        ])
+        hud.show_transcript_review("Track this part through the remaining frames.")
+        hud.set_progress(320, 2048, proposals=41, review=6, unresolved=2)
+        hud.show_chunk_ask({
+            "range": [0, 299], "frames": 300,
+            "decisions": {"accept": 35, "review": 6},
+            "tracks": [{"track_id": "t0001", "label": "part", "frames": 300, "mean_confidence": 0.91, "review": 6}],
+        })
+        hud.summon()
+        app.processEvents()
+        if a.screenshot:
+            out_path = a.screenshot
+            hud.grab().save(out_path, "PNG")
+            print(f"Saved Qt HUD preview screenshot to {out_path}")
+            return
+        sys.exit(app.exec())
+    if a.server_url:
+        from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
         from ..desktop.api_client import HostedApiClient
         from ..desktop.auth import load_bearer_token
         from ..desktop.controller import HostedHudController
         from ..desktop.selection import CalibratedCanvas
         from ..desktop.settings import DesktopSettings
+        from ..desktop.settings_dialog import SettingsDialog
+        from ..desktop.user_settings import load_user_settings
         from .ui import CanvasPicker, Hud, Overlay
-        settings = DesktopSettings(server_url=a.server_url, token_env=a.token_env, supervised_only=True)
+        from .voice import PushToTalkVoice, list_input_devices
+
+        user_cfg = load_user_settings()
+        settings = DesktopSettings(server_url=a.server_url, token_env=a.token_env,
+                                   corner=user_cfg.window.corner, supervised_only=True)
         client = HostedApiClient(settings, load_bearer_token(settings.token_env))
-        app = QApplication(sys.argv)
+        app = QApplication.instance() or QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
-        overlay, hud = Overlay(), Hud(settings.corner, supervised_only=True)
-        ctl = HostedHudController(client, hud, overlay)
+        overlay = Overlay()
+        hud = Hud(user_cfg.window.corner, width=user_cfg.window.width, supervised_only=True)
+        voice = None
+        if user_cfg.voice.enabled:
+            voice = PushToTalkVoice(
+                model_size=user_cfg.voice.model,
+                device=user_cfg.voice.device,
+                compute_type=user_cfg.voice.compute_type,
+                language=user_cfg.voice.language,
+                sample_rate=user_cfg.voice.sample_rate,
+                max_seconds=user_cfg.voice.max_seconds,
+                input_device=user_cfg.voice.input_device or None,
+                local_files_only=user_cfg.voice.local_files_only,
+            )
+        ctl = HostedHudController(client, hud, overlay, voice=voice)
         try:
             ctl.connect()
         except Exception:
             pass
+        # System tray icon: closing HUD hides to tray without stopping active runs.
+        tray = QSystemTrayIcon(app.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon), app)
+        tray.setToolTip("Project Vision Harness — Annotation agent")
+        menu = QMenu()
+        menu.addAction("Show HUD", hud.summon)
+        menu.addAction("Quit", app.quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(lambda _reason: hud.summon())
+        tray.show()
+
+        def open_settings():
+            try:
+                mics = [d["name"] for d in list_input_devices()]
+            except Exception:
+                mics = []
+            dlg = SettingsDialog(user_cfg, hud, input_devices=mics)
+            dlg.settings_saved.connect(ctl.apply_user_settings)
+            dlg.exec()
+
+        hud.settings_clicked.connect(open_settings)
         picker = []
         def start_calibration():
             if picker:
@@ -95,6 +167,21 @@ def main(argv=None):
             p.canceled.connect(lambda: (hud.set_status("Canvas calibration canceled."), picker.clear()))
             p.show_picker()
         hud.calibrate_clicked.connect(start_calibration)
+        hud.select_object_clicked.connect(start_calibration)
+        try:
+            from PySide6.QtCore import QObject, Signal
+            from .triggers import start_triggers
+
+            class _SummonBridge(QObject):
+                summon_sig = Signal()
+
+            bridge = _SummonBridge()
+            bridge.summon_sig.connect(hud.summon)
+            hotkey = user_cfg.hotkeys.summon.lower().replace("ctrl", "<ctrl>").replace("alt", "<alt>")
+            ptt_hk = user_cfg.hotkeys.push_to_talk.lower().replace("ctrl", "<ctrl>").replace("alt", "<alt>")
+            start_triggers(bridge.summon_sig.emit, hotkey, ctl.ptt_press_signal.emit if voice else None, ptt_hk)
+        except Exception as exc:
+            print("Global triggers unavailable:", exc, file=sys.stderr)
         hud.summon()
         sys.exit(app.exec())
     cfg = load_config(a.config or default_config_path())

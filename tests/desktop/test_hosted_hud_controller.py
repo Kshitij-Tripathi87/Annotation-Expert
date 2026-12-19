@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 
 from cvat_harness.agent.ui import Hud, Overlay
 from cvat_harness.cvat_adapter import MockCVAT
+from tests.desktop._transport import TestClientTransport
 from cvat_harness.desktop.api_client import HostedApiClient
 from cvat_harness.desktop.controller import HostedHudController
 from cvat_harness.desktop.selection import CalibratedCanvas
@@ -64,7 +65,7 @@ def test_full_workflow_from_native_hud_controller(tmp_path: Path):
     api_client = HostedApiClient(
         DesktopSettings(server_url="http://127.0.0.1:8080", supervised_only=True),
         tok,
-        transport=test_client._transport,
+        transport=TestClientTransport(test_client),
     )
     ctl = HostedHudController(api_client, hud, overlay)
 
