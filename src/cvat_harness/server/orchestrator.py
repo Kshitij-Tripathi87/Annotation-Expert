@@ -195,6 +195,7 @@ class Orchestrator:
                     job_id=req.job_id,
                     frame_start=chosen_start,
                     frame_end=chosen_end,
+                    scope_kind=scope_kind,
                     classes=req.classes,
                     summary=summary,
                     steps=self._default_steps(chosen_action, planned_req),
