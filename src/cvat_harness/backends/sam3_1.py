@@ -328,7 +328,7 @@ class Sam3Backend:
         box: tuple[int, int, int, int] | None = None,
         image_width: int | None = None,
         image_height: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> list[VideoMaskPrediction]:
         """Add a text, point or box seed prompt to one frame in a video session."""
         if session_id not in self._active_sessions:
             raise SamBackendError("Unknown or expired SAM 3.1 video session")
@@ -405,7 +405,7 @@ class Sam3Backend:
             for item in stream:
                 yield from self._normalise_video_output(item)
 
-    def _normalise_video_output(self, result: dict[str, Any]) -> Iterator[VideoMaskPrediction]:
+    def _normalise_video_output(self, result: dict[str, Any]) -> list[VideoMaskPrediction]:
         if not isinstance(result, dict):
             raise SamBackendError("SAM 3.1 returned a malformed video result")
         frame_index = int(result.get("frame_index", -1))
@@ -416,7 +416,7 @@ class Sam3Backend:
         masks_value = outputs.get("out_binary_masks")
         if masks_value is None:
             if len(object_ids) == 0:
-                return iter(())
+                return []
             raise SamBackendError("SAM 3.1 video output omitted out_binary_masks")
         masks = _normalize_masks(masks_value)
         if len(masks) != len(object_ids):
@@ -434,7 +434,7 @@ class Sam3Backend:
                     box=box,
                 )
             )
-        return iter(predictions)
+        return predictions
 
     def close_video_session(self, session_id: str) -> None:
         if session_id not in self._active_sessions:

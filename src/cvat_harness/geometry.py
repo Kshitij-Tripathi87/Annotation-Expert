@@ -33,8 +33,13 @@ def box_from_mask(mask: np.ndarray) -> tuple[int, int, int, int]:
 
 
 def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
-    inter = np.logical_and(a, b).sum()
-    union = np.logical_or(a, b).sum()
+    """Intersection-over-union for two full-frame pixel masks."""
+    left = np.asarray(a).astype(bool)
+    right = np.asarray(b).astype(bool)
+    if left.ndim != 2 or right.ndim != 2 or left.shape != right.shape:
+        raise ValueError("mask IoU requires 2D masks with identical dimensions")
+    inter = int(np.logical_and(left, right).sum())
+    union = int(np.logical_or(left, right).sum())
     return float(inter / union) if union else 0.0
 
 
