@@ -33,6 +33,7 @@ class VoiceInput:
         self.max_seconds = max_seconds
         self._stream: Any = None
         self._chunks: list[np.ndarray] = []
+        self._captured_samples = 0
         self._lock = threading.Lock()
         self._started_at = 0.0
 
@@ -45,6 +46,7 @@ class VoiceInput:
             if self._stream is not None:
                 raise RuntimeError("Push-to-talk recording is already active")
             self._chunks = []
+            self._captured_samples = 0
             self._started_at = time.monotonic()
 
             def callback(indata, _frames, _time_info, status):
@@ -54,7 +56,11 @@ class VoiceInput:
                     pass
                 with self._lock:
                     if self._stream is not None:
-                        self._chunks.append(indata[:, 0].copy())
+                        remaining = max(int(self.max_seconds * self.sr) - self._captured_samples, 0)
+                        if remaining:
+                            chunk = indata[:remaining, 0].copy()
+                            self._chunks.append(chunk)
+                            self._captured_samples += len(chunk)
 
             stream = sd.InputStream(
                 samplerate=self.sr, channels=1, dtype="float32",
@@ -80,6 +86,7 @@ class VoiceInput:
             self._stream = None
             chunks = self._chunks
             self._chunks = []
+            self._captured_samples = 0
             started_at = self._started_at
         if stream is None:
             return np.zeros(0, dtype=np.float32)
