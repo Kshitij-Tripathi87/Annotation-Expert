@@ -82,10 +82,13 @@ def test_full_workflow_from_native_hud_controller(tmp_path: Path):
     # 3. Voice command pauses for transcript review before running.
     run = ctl.submit_command("track this pa", input_source="voice_confirmed", frame_start=0, frame_end=5, chunk_frames=3)
     assert run["status"] == "TRANSCRIPT_REVIEW"
+    assert run["plan"]["model_id"] == "awaiting-transcript-confirmation"
     assert not hud.transcript_box.isHidden()
 
     # 4. Human corrects & confirms transcript -> queued -> backend worker processes both chunks.
-    ctl.confirm_transcript("Track this part through frame 5.")
+    confirmed = ctl.confirm_transcript("Track this part through frame 5.")
+    assert confirmed["status"] == "QUEUED"
+    assert confirmed["plan"]["model_id"] == "deterministic-rules"
     assert worker.process_one() is True
     synced = ctl.sync_run()
     assert synced["status"] == "CHUNK_REVIEW"
