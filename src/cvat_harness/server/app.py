@@ -9,7 +9,7 @@ import uuid
 from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -221,15 +221,18 @@ def create_hosted_app(service: HostedService) -> FastAPI:
             raise HTTPException(status_code=503, detail=str(exc)) from None
         except Exception:
             raise HTTPException(status_code=503, detail="Hosted voice service is unavailable") from None
-        return {
-            "transcript": result.transcript,
-            "language_code": result.language_code,
-            "language_probability": result.language_probability,
-            "provider": result.provider,
-            "model_id": result.model_id,
-            "model_version": result.model_version,
-            "latency_ms": result.latency_ms,
-        }
+        return JSONResponse(
+            content={
+                "transcript": result.transcript,
+                "language_code": result.language_code,
+                "language_probability": result.language_probability,
+                "provider": result.provider,
+                "model_id": result.model_id,
+                "model_version": result.model_version,
+                "latency_ms": result.latency_ms,
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
 
     @api.post("/v1/voice/speak")
     async def synthesize_voice(req: VoiceSpeakRequest, principal: CurrentUser):
