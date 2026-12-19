@@ -203,3 +203,45 @@ def polygon_to_mask(polygons: list[list[float]], image_shape: tuple[int, int]) -
     canvas = np.zeros((height, width), dtype=np.uint8)
     cv2.fillPoly(canvas, rings, color=1)
     return canvas.astype(bool)
+
+
+def decode_mask_points(points: list[int | float], image_shape: tuple[int, int]) -> np.ndarray:
+    """Decode the official CVAT mask points format into a full-frame boolean bitmap."""
+    height, width = (int(image_shape[0]), int(image_shape[1]))
+    if height <= 0 or width <= 0 or len(points) < 5:
+        raise ValueError("invalid mask points or image dimensions")
+
+    values: list[int] = []
+    for value in points:
+        numeric = float(value)
+        if not numeric.is_integer():
+            raise ValueError(f"mask RLE values must be integers: {value!r}")
+        values.append(int(numeric))
+    *run_lengths, x1, y1, x2, y2 = values
+    x2 += 1
+    y2 += 1
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+        raise ValueError("encoded mask bbox is outside the source frame")
+    crop_size = (x2 - x1) * (y2 - y1)
+    if any(length < 0 for length in run_lengths) or sum(run_lengths) != crop_size:
+        raise ValueError("mask RLE run lengths do not cover the encoded bbox")
+    alternating = (np.arange(len(run_lengths)) & 1) != 0
+    crop = np.repeat(alternating, run_lengths)
+    if crop.size != crop_size:
+        raise ValueError("mask RLE did not decode to the bbox dimensions")
+    full = np.zeros((height, width), dtype=bool)
+    full[y1:y2, x1:x2] = crop.reshape((y2 - y1, x2 - x1))
+    return full
+
+
+def mask_iou(left: np.ndarray, right: np.ndarray) -> float:
+    """Intersection-over-union for two full-frame pixel masks."""
+    a = np.asarray(left).astype(bool)
+    b = np.asarray(right).astype(bool)
+    if a.ndim != 2 or b.ndim != 2 or a.shape != b.shape:
+        raise ValueError("mask IoU requires 2D masks with identical dimensions")
+    union = int(np.logical_or(a, b).sum())
+    if union == 0:
+        return 0.0
+    intersection = int(np.logical_and(a, b).sum())
+    return intersection / union
