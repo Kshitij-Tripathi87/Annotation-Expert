@@ -135,6 +135,17 @@ class Orchestrator:
                 if chosen_action not in ("track_selected_part", "annotate_range"):
                     raise ValueError("Planner returned a disallowed action; no run was queued")
                 scope_kind = res.data["scope_kind"]
+                if chosen_action == "track_selected_part" and req.selection is None:
+                    raise ValueError(
+                        "Tracking requires an explicit selected region. Select the target or clarify the request before running."
+                    )
+                all_scope_hint = re.search(
+                    r"\b(all|every|whole|entire|full)\b.*\b(frames?|video|task|sequence|job)\b",
+                    req.command_text,
+                    re.IGNORECASE,
+                )
+                if all_scope_hint and scope_kind != "entire_job":
+                    raise ValueError("The command requests the entire job but the planner did not resolve that scope")
                 if scope_kind == "ambiguous":
                     raise ValueError("The voice command is ambiguous; clarify the task or frame scope before running")
                 if scope_kind not in ("current_context", "frame_range", "entire_job"):
