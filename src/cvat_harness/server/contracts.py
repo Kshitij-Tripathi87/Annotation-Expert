@@ -273,7 +273,7 @@ class ProposalItem(StrictModel):
     source: str = "model"
     model_id: str = "unknown"
     model_version: str = "unknown"
-    provenance: Literal["real_remote", "provisional_fallback", "deterministic_rules"] = "deterministic_rules"
+    provenance: Literal["real_remote", "provisional_fallback", "deterministic_rules", "local_model"] = "deterministic_rules"
     reasons: list[str] = Field(default_factory=list)
 
 
