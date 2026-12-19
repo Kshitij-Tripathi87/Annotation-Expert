@@ -13,7 +13,7 @@ from typing import Any, Callable
 import numpy as np
 from sqlalchemy import select
 
-from ..geometry import box_iou
+from ..geometry import box_iou, box_from_mask, encode_mask_points
 from ..server.contracts import RunState, canonical_digest
 from ..server.db import HostedRun, ProposalRecord, RunChunk, SaaSDatabase
 from ..server.events import EventLog
@@ -137,11 +137,31 @@ def process_run_streaming(
                 decision = str(cand.get("decision", "review"))
                 chunk_counts[decision] += 1
                 total_decisions[decision] += 1
+                if cand.get("mask") is not None:
+                    mask = np.asarray(cand["mask"]).astype(bool)
+                    if mask.ndim != 2 or not mask.any():
+                        unresolved_frames.append(fi)
+                        continue
+                    if mask.shape != image.shape[:2]:
+                        raise ValueError(
+                            f"proposer mask shape {mask.shape} does not match frame shape {image.shape[:2]}"
+                        )
+                    box = list(box_from_mask(mask))
+                    geometry = {
+                        "type": "mask",
+                        "points": encode_mask_points(mask),
+                    }
+                else:
+                    geometry = {
+                        "type": "rectangle",
+                        "points": [int(v) for v in box],
+                    }
                 prop = {
                     "frame": fi,
                     "object_key": f"{fi}:{obj_i}",
                     "label": str(cand["label"]),
                     "box": box,
+                    "geometry": geometry,
                     "score": float(cand.get("score", 0.0)),
                     "track_id": best_tid,
                     "decision": decision,
@@ -162,11 +182,12 @@ def process_run_streaming(
             {
                 "frame": p["frame"],
                 "label": p["label"],
-                "box": p["box"],
+                "type": p["geometry"]["type"],
+                "points": p["geometry"]["points"],
                 "attributes": {
                     "needs_review": p["decision"] == "review",
                     "confidence": round(float(p["score"]), 3),
-                    "source": p["model_id"],
+                    "source": "cvat-harness",
                     "run_id": run_id,
                     "track_id": p["track_id"] or "",
                 },
@@ -208,7 +229,7 @@ def process_run_streaming(
                         frame=p["frame"],
                         object_key=p["object_key"],
                         label=p["label"],
-                        geometry_json=p["box"],
+                        geometry_json=p["geometry"],
                         score=p["score"],
                         track_id=p["track_id"],
                         review_state=p["decision"],
