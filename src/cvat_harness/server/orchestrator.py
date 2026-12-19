@@ -1,6 +1,7 @@
 """Deterministic orchestrator owning the run state machine, planning, and approval gates."""
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
@@ -178,15 +179,49 @@ class Orchestrator:
             except ModelGatewayError:
                 pass  # Fall back honestly to deterministic rules, never claiming remote inference.
 
+        # Deterministic fallback is deliberately limited to clear English commands.
+        # Do not pretend that keyword matching understands a mixed-language instruction.
+        command = req.command_text.casefold()
+        if any(ord(char) > 127 for char in command) or re.search(
+            r"\\b(karo|karna|kar|sab|sabhi|poore|wala|wali|ko|se|tak|mein)\\b",
+            command,
+        ):
+            raise ValueError(
+                "No approved multilingual planner is configured. This voice instruction was not queued; "
+                "configure PVH_PLANNER_* or use a supported English command."
+            )
+        if not re.search(
+            r"\\b(annotat\\w*|label\\w*|detect\\w*|find|mark\\w*|segment\\w*|track\\w*|outline\\w*|follow)\\b",
+            command,
+        ):
+            raise ValueError(
+                "The instruction could not be interpreted safely by deterministic rules; no run was queued."
+            )
+        chosen_start, chosen_end = req.frame_start, req.frame_end
+        explicit_range = re.search(
+            r"\\bframes?\\s*(\\d+)\\s*(?:to|through|until|-)\\s*(\\d+)\\b",
+            command,
+        )
+        if explicit_range:
+            chosen_start, chosen_end = int(explicit_range.group(1)), int(explicit_range.group(2))
+        elif re.search(r"\\b(all|every|whole|entire)\\b.*\\b(frames?|video|task|sequence)\\b", command):
+            if job_bounds is None:
+                raise ValueError("Cannot expand to all frames because the authorized CVAT job range is unavailable")
+            chosen_start, chosen_end = job_bounds
+        if job_bounds is not None and (chosen_start < job_bounds[0] or chosen_end > job_bounds[1]):
+            raise ValueError("Requested frame range is outside the authorized CVAT job")
+        if chosen_end < chosen_start:
+            raise ValueError("Requested frame range is invalid")
+        fallback_req = req.model_copy(update={"frame_start": chosen_start, "frame_end": chosen_end})
         return InterpretedPlan(
             action=action,
             task_id=req.task_id,
             job_id=req.job_id,
-            frame_start=req.frame_start,
-            frame_end=req.frame_end,
+            frame_start=chosen_start,
+            frame_end=chosen_end,
             classes=req.classes,
-            summary=f"Run {action} on task {req.task_id}, job {req.job_id}, frames {req.frame_start}–{req.frame_end} (drafts require chunk approval).",
-            steps=self._default_steps(action, req),
+            summary=f"Run {action} on task {req.task_id}, job {req.job_id}, frames {chosen_start}–{chosen_end} (drafts require chunk approval).",
+            steps=self._default_steps(action, fallback_req),
             model_id="deterministic-rules",
             model_version="v1",
             provenance="deterministic_rules",
@@ -347,6 +382,18 @@ class Orchestrator:
 
         # The planner sees only the human-confirmed transcript. No execution is queued here.
         plan = self.build_plan(organization_id=org_id, req=req, trace_id=trace_id)
+        frame_count = plan.frame_end - plan.frame_start + 1
+        self._policy_check(org_id, req.project_id, frame_count)
+        new_source_digest = canonical_digest(
+            {
+                "org": org_id,
+                "project": req.project_id,
+                "task": req.task_id,
+                "job": req.job_id,
+                "frames": [plan.frame_start, plan.frame_end],
+                "selection": req.selection.model_dump() if req.selection else None,
+            }
+        )
         with self.db.Session.begin() as s:
             run = s.get(HostedRun, run_id)
             if run is None:
@@ -354,6 +401,10 @@ class Orchestrator:
             if RunState(run.status) != RunState.TRANSCRIPT_REVIEW:
                 raise ValueError(f"Run changed state during transcript planning: {run.status}")
             run.plan_json = plan.model_dump()
+            run.frame_start = plan.frame_start
+            run.frame_end = plan.frame_end
+            run.classes_json = plan.classes
+            run.source_digest = new_source_digest
             validate_transition(RunState.TRANSCRIPT_REVIEW, RunState.PLAN_GENERATION)
             validate_transition(RunState.PLAN_GENERATION, RunState.PLAN_VALIDATION)
             validate_transition(RunState.PLAN_VALIDATION, RunState.USER_CONFIRMATION)
