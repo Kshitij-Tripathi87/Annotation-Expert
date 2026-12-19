@@ -27,6 +27,7 @@ class QueueMessage:
 class WorkQueue(Protocol):
     def enqueue(self, queue_name: str, idempotency_key: str, payload: dict[str, Any]) -> str: ...
     def lease(self, queue_name: str, lease_seconds: float = 60.0) -> QueueMessage | None: ...
+    def extend(self, message_id: str, lease_token: str, lease_seconds: float = 60.0) -> bool: ...
     def ack(self, message_id: str, lease_token: str) -> bool: ...
     def nack(self, message_id: str, lease_token: str, requeue: bool = True) -> bool: ...
 
@@ -102,6 +103,17 @@ class InMemoryWorkQueue:
                     attempts=msg["attempts"],
                 )
             return None
+
+    def extend(self, message_id: str, lease_token: str, lease_seconds: float = 60.0) -> bool:
+        """Renew a lease only while the caller still owns its current token."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        with self._lock:
+            msg = self._messages.get(message_id)
+            if msg is None or msg["acked"] or msg["lease_token"] != lease_token:
+                return False
+            msg["leased_until"] = time.time() + float(lease_seconds)
+            return True
 
     def ack(self, message_id: str, lease_token: str) -> bool:
         with self._lock:
@@ -226,6 +238,34 @@ class RedisWorkQueue:
             leased_until=deadline,
             attempts=attempts,
         )
+
+    def extend(self, message_id: str, lease_token: str, lease_seconds: float = 60.0) -> bool:
+        """Atomically renew a Redis lease if the token still belongs to this worker."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        raw = self._r.get(self._msg_key(message_id))
+        if not raw:
+            return False
+        message = json.loads(raw)
+        processing_key = self._processing_key(message["queue_name"])
+        lease_key = f"{self._prefix}:lease:{message_id}"
+        deadline = time.time() + float(lease_seconds)
+        script = (
+            "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
+            "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]) "
+            "redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4]) return 1"
+        )
+        result = self._r.eval(
+            script,
+            2,
+            lease_key,
+            processing_key,
+            lease_token,
+            max(1, int(lease_seconds)),
+            deadline,
+            message_id,
+        )
+        return bool(result)
 
     def ack(self, message_id: str, lease_token: str) -> bool:
         current = self._r.get(f"{self._prefix}:lease:{message_id}")
