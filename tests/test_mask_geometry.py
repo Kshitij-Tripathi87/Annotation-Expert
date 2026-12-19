@@ -5,7 +5,9 @@ import pytest
 
 from cvat_harness.geometry import (
     box_from_mask,
+    decode_mask_points,
     encode_mask_points,
+    mask_iou,
     mask_to_polygons,
     polygon_to_mask,
 )
@@ -61,3 +63,26 @@ def test_polygon_conversion_refuses_holes_instead_of_destroying_topology():
     mask[10:20, 10:20] = False
     with pytest.raises(ValueError, match="holes"):
         mask_to_polygons(mask)
+
+
+def test_production_cvat_mask_decoder_round_trips_sdk_compatible_rle():
+    mask = np.zeros((19, 27), dtype=bool)
+    mask[2:14, 4:18] = True
+    mask[7:10, 9:13] = False
+    encoded = encode_mask_points(mask)
+
+    decoded = decode_mask_points(encoded, mask.shape)
+    assert np.array_equal(decoded, mask)
+    assert mask_iou(mask, decoded) == 1.0
+
+
+def test_mask_iou_is_pixel_based_and_rejects_shape_mismatch():
+    left = np.zeros((20, 20), dtype=bool)
+    right = np.zeros((20, 20), dtype=bool)
+    left[1:12, 1:12] = True
+    right[7:18, 7:18] = True
+
+    expected = np.logical_and(left, right).sum() / np.logical_or(left, right).sum()
+    assert mask_iou(left, right) == pytest.approx(expected)
+    with pytest.raises(ValueError, match="identical dimensions"):
+        mask_iou(left, np.zeros((10, 10), dtype=bool))
