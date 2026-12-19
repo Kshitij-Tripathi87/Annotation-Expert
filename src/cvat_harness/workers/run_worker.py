@@ -11,9 +11,11 @@ import signal
 import time
 from pathlib import Path
 
+from ..server.agent_catalog import AgentAvailability, AgentCatalog, ExecutionEnvironment, RuntimeProfile
 from ..server.connection_factory import ConnectionFactory
 from ..server.bundles import verify_runtime_bundle
 from ..server.db import SaaSDatabase
+from ..server.contracts import ModelRole
 from ..server.events import EventLog
 from ..server.queue import RedisWorkQueue
 from ..server.secrets import EnvSecretProvider
@@ -42,9 +44,8 @@ def _build_worker() -> InferenceWorker:
         manifest_path=_required_env("PVH_RUNTIME_BUNDLE_MANIFEST"),
         trusted_public_key_b64=_required_env("PVH_RUNTIME_BUNDLE_PUBLIC_KEY"),
     )
-    AgentCatalog().verify_bundle_catalog(
-        runtime_bundle.resolve_file(kind="agent_catalog").path
-    )
+    catalog = AgentCatalog()
+    catalog.verify_bundle_catalog(runtime_bundle.resolve_file(kind="agent_catalog").path)
     policy = WorkerPolicy.from_verified_bundle(runtime_bundle)
     model = runtime_bundle.resolve_model(
         role="segmenter",
@@ -61,6 +62,8 @@ def _build_worker() -> InferenceWorker:
     model_version = str(model.model_version)
     device = os.environ.get("PVH_SAM3_DEVICE", "cuda").strip() or "cuda"
 
+    gpu_available = False
+    available_vram_mb = 0
     if device.startswith("cuda"):
         try:
             import torch
@@ -70,9 +73,39 @@ def _build_worker() -> InferenceWorker:
             raise RuntimeError("PVH_SAM3_DEVICE selects CUDA but no CUDA device is available")
         if torch.cuda.device_count() < 1:
             raise RuntimeError("No CUDA devices were enumerated by the worker runtime")
+        gpu_available = True
+        available_vram_mb = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024))
     elif os.environ.get("PVH_WORKER_ALLOW_CPU", "").lower() not in {"1", "true", "yes"}:
         raise RuntimeError(
             "Production worker defaults to CUDA. Set PVH_WORKER_ALLOW_CPU=1 only for an explicit CPU smoke test."
+        )
+
+    execution_environment = ExecutionEnvironment(
+        os.environ.get("PVH_EXECUTION_ENV", "cloud").strip().lower()
+    )
+    profile = RuntimeProfile(
+        environment=execution_environment,
+        installed_capabilities=frozenset({
+            "vision.segment_image",
+            "geometry.mask",
+            "vision.sam3.1_image",
+        }),
+        installed_model_roles=frozenset({ModelRole.SEGMENTER}),
+        installed_backends=frozenset({"sam3.1_image"}),
+        available_vram_mb=available_vram_mb,
+        available_ram_mb=0,
+        cpu_cores=max(1, os.cpu_count() or 1),
+        gpu_available=gpu_available,
+        vlm_enabled=False,
+        network_available=True,
+        policy_bundle_verified=runtime_bundle.policy_bundle_verified,
+        agent_bundle_verified=runtime_bundle.agent_catalog_verified,
+    )
+    resolution = catalog.resolve("vision_segmenter", profile)
+    if resolution.availability == AgentAvailability.UNAVAILABLE:
+        raise RuntimeError(
+            "Vision Segmentation Agent is unavailable in this runtime profile: "
+            + "; ".join(resolution.degraded_reasons + resolution.missing_capabilities)
         )
 
     db = SaaSDatabase(database_url)
