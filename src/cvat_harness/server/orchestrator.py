@@ -140,7 +140,12 @@ class Orchestrator:
                         "Tracking requires an explicit selected region. Select the target or clarify the request before running."
                     )
                 all_scope_hint = re.search(
-                    r"\b(all|every|whole|entire|full)\b.*\b(frames?|video|task|sequence|job)\b",
+                    r"(?:"
+                    r"\b(?:all|every|whole|entire|full|sab|sabhi|poora|poori|poore)\b"
+                    r".{0,40}\b(?:frames?|frame|video|task|sequence|job)\b"
+                    r"|(?:पूरा|पूरी|पूरे|सभी|सारा|सारी|सारे|सब|முழு|முழுவதும்|எல்லா|அனைத்து|ಪೂರ್ಣ|ಎಲ್ಲಾ|ಸಂಪೂರ್ಣ)"
+                    r".{0,40}(?:frame|frames|video|task|sequence|job|फ्रेम|வீடியோ|ಫ್ರೇಮ್)"
+                    r")",
                     req.command_text,
                     re.IGNORECASE,
                 )
