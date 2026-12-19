@@ -25,7 +25,7 @@ RUN python -m pip install --upgrade pip wheel setuptools \
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN python -m pip install '.[cvat,vision-geometry]'
+RUN python -m pip install '.[cvat,vision-geometry]' psycopg[binary] redis boto3
 
 # Pin source code independently from the separately staged, checksum-verified weights.
 RUN python -m pip install 'git+https://github.com/facebookresearch/sam3.git@${SAM3_COMMIT}'
