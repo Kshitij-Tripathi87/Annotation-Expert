@@ -133,7 +133,7 @@ class Orchestrator:
                     raise ValueError("Planner response omitted required intent fields")
                 chosen_action = res.data["action"]
                 if chosen_action not in ("track_selected_part", "annotate_range"):
-                    raise ModelGatewayError(f"Disallowed planner action: {chosen_action!r}")
+                    raise ValueError("Planner returned a disallowed action; no run was queued")
                 scope_kind = res.data["scope_kind"]
                 if scope_kind == "ambiguous":
                     raise ValueError("The voice command is ambiguous; clarify the task or frame scope before running")
