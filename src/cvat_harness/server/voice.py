@@ -10,6 +10,7 @@ import binascii
 import hashlib
 import io
 import time
+import wave
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,6 +40,7 @@ class VoiceGateway:
     """Routes ASR through an organization-authorized, versioned model registration."""
 
     MAX_AUDIO_BYTES = 2_000_000
+    MAX_AUDIO_SECONDS = 12.0
     MODES = frozenset({"transcribe", "codemix", "verbatim", "translit", "translate"})
 
     def __init__(
@@ -73,6 +75,17 @@ class VoiceGateway:
             raise VoiceGatewayError("Only mono WAV audio is accepted by the hosted voice endpoint")
         if mode not in self.MODES:
             raise VoiceGatewayError("Unsupported speech transcription mode")
+        try:
+            with wave.open(io.BytesIO(audio), "rb") as wav:
+                if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or wav.getframerate() != 16000:
+                    raise VoiceGatewayError("Audio must be mono 16 kHz PCM16 WAV")
+                duration = wav.getnframes() / float(wav.getframerate())
+                if duration <= 0 or duration > self.MAX_AUDIO_SECONDS:
+                    raise VoiceGatewayError("Audio duration must be between 0 and 12 seconds")
+        except VoiceGatewayError:
+            raise
+        except (wave.Error, EOFError, OSError):
+            raise VoiceGatewayError("Audio payload is not a valid WAV file") from None
 
         artifact = self.registry.resolve_role(ModelRole.SPEECH_ASR, organization_id)
         if artifact is None:
