@@ -22,6 +22,7 @@ from .contracts import (
 )
 from .db import (
     AuditRecord,
+    CvatJobRecord,
     HostedRun,
     ProjectPolicy,
     ProposalRecord,
@@ -74,6 +75,19 @@ class Orchestrator:
         req: RunCreateRequest,
         trace_id: str,
     ) -> InterpretedPlan:
+        job_bounds = None
+        with self.db.Session() as s:
+            job = s.scalar(
+                select(CvatJobRecord).where(
+                    CvatJobRecord.organization_id == organization_id,
+                    CvatJobRecord.project_id == req.project_id,
+                    CvatJobRecord.task_id == req.task_id,
+                    CvatJobRecord.job_id == req.job_id,
+                    CvatJobRecord.enabled.is_(True),
+                )
+            )
+            if job is not None:
+                job_bounds = (int(job.frame_start), int(job.frame_end))
         """Use the registered remote Planner LLM when available, else deterministic rules.
 
         Text and confirmed voice commands pass through this exact same contract.
@@ -89,22 +103,27 @@ class Orchestrator:
                             "role": "system",
                             "content": (
                                 "Return one JSON object with keys action ('track_selected_part' or "
-                                "'annotate_range') and summary (short plain-language sentence in the same language "
-                                "or natural code-mixed style as the confirmed user command). "
+                                "'annotate_range'), summary, frame_start, and frame_end. "
+                                "summary must be a short plain-language sentence in the same language or natural "
+                                "code-mixed style as the confirmed user command. frame_start and frame_end must both be "
+                                "integers for an explicit requested range, or both null when the user did not specify "
+                                "a range. If the user says all/entire job, use the authorized job bounds provided. "
                                 "The user's command may be in any language or code-mixed (for example Hindi-English, "
                                 "Kannada-English, Tamil-English). Understand the operational intent directly; do not "
                                 "require English translation. Preserve exact CVAT terminology, project label names, IDs, "
                                 "frame numbers, directions, negations, and uncertainty. If the command is ambiguous, "
-                                "describe only what is grounded in the supplied context and do not invent missing scope. "
-                                "Never invent tools, task IDs, frame bounds, classes, or write permissions."
+                                "do not invent missing scope: return null range bounds. Never invent tools, task IDs, "
+                                "frame bounds, classes, or write permissions."
                             ),
                         },
                         {
                             "role": "user",
                             "content": (
                                 f"Command: {req.command_text}\n"
-                                f"Frames: {req.frame_start}..{req.frame_end}\n"
-                                f"Classes: {req.classes}\nHas selection: {req.selection is not None}"
+                                f"Current selected range: {req.frame_start}..{req.frame_end}\n"
+                                f"Authorized job range: {job_bounds if job_bounds is not None else 'not available; do not expand current range'}\n"
+                                f"Classes already supplied by caller: {req.classes}\n"
+                                f"Has selection: {req.selection is not None}"
                             ),
                         },
                     ],
@@ -113,16 +132,45 @@ class Orchestrator:
                 chosen_action = res.data.get("action", action)
                 if chosen_action not in ("track_selected_part", "annotate_range"):
                     raise ModelGatewayError(f"Disallowed planner action: {chosen_action!r}")
-                summary = str(res.data.get("summary") or f"{chosen_action} frames {req.frame_start}–{req.frame_end}")[:500]
+                raw_start = res.data.get("frame_start")
+                raw_end = res.data.get("frame_end")
+                if (raw_start is None) != (raw_end is None):
+                    raise ValueError("Planner must return both frame bounds or neither")
+                if raw_start is not None:
+                    if (
+                        not isinstance(raw_start, int) or isinstance(raw_start, bool)
+                        or not isinstance(raw_end, int) or isinstance(raw_end, bool)
+                    ):
+                        raise ValueError("Planner returned non-integer frame bounds")
+                    chosen_start, chosen_end = raw_start, raw_end
+                else:
+                    chosen_start, chosen_end = req.frame_start, req.frame_end
+                if chosen_start < 0 or chosen_end < chosen_start:
+                    raise ValueError("Planner returned an invalid frame range")
+                if job_bounds is not None and (
+                    chosen_start < job_bounds[0] or chosen_end > job_bounds[1]
+                ):
+                    raise ValueError(
+                        f"Requested frames {chosen_start}–{chosen_end} are outside authorized job range "
+                        f"{job_bounds[0]}–{job_bounds[1]}"
+                    )
+                if job_bounds is None and (
+                    chosen_start < req.frame_start or chosen_end > req.frame_end
+                ):
+                    raise ValueError(
+                        "Cannot expand the selected range because authorized CVAT job bounds are unavailable"
+                    )
+                summary = str(res.data.get("summary") or f"{chosen_action} frames {chosen_start}–{chosen_end}")[:500]
+                planned_req = req.model_copy(update={"frame_start": chosen_start, "frame_end": chosen_end})
                 return InterpretedPlan(
                     action=chosen_action,
                     task_id=req.task_id,
                     job_id=req.job_id,
-                    frame_start=req.frame_start,
-                    frame_end=req.frame_end,
+                    frame_start=chosen_start,
+                    frame_end=chosen_end,
                     classes=req.classes,
                     summary=summary,
-                    steps=self._default_steps(chosen_action, req),
+                    steps=self._default_steps(chosen_action, planned_req),
                     model_id=res.model_id,
                     model_version=res.model_version,
                     provenance=res.provenance,
