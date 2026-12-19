@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from ..server.contracts import (
     ChunkApprovalRequest,
@@ -57,6 +57,9 @@ class HostedHudController(QObject):
         self.voice_error.connect(self._on_voice_error)
         self.voice_output_error.connect(self._on_voice_output_error)
         self._ptt_active = False
+        self._ptt_timer = QTimer(self)
+        self._ptt_timer.setSingleShot(True)
+        self._ptt_timer.timeout.connect(self._on_ptt_timeout)
         if voice is None and hasattr(hud, "btn_mic"):
             hud.btn_mic.setEnabled(False)
             hud.btn_mic.setToolTip("Voice not configured on this workstation")
@@ -373,18 +376,26 @@ class HostedHudController(QObject):
         try:
             self.voice.start_recording()
             self._ptt_active = True
+            max_seconds = float(getattr(self.voice, "max_seconds", 12.0))
+            self._ptt_timer.start(max(100, int(max_seconds * 1000)))
             self.hud.btn_mic.setText("Listening…")
             source = "local speech model" if getattr(self.voice, "has_local_model", False) else "hosted multilingual speech"
             self.hud.set_status("Listening locally. Release to review the transcript (" + source + ").")
         except Exception as exc:
             self.hud.set_status(f"Microphone unavailable: {exc}")
 
+    def _on_ptt_timeout(self) -> None:
+        if self._ptt_active:
+            self._stop_ptt()
+            self.hud.set_status("12-second voice capture limit reached; reviewing the transcript…")
+
     def _stop_ptt(self) -> None:
         if self.voice is None or not self._ptt_active:
             return
         self._ptt_active = False
+        self._ptt_timer.stop()
         self.hud.btn_mic.setText("Hold to speak")
-        self.hud.set_status("Transcribing locally…")
+        self.hud.set_status("Transcribing voice command…")
         import threading
 
         def transcribe():
