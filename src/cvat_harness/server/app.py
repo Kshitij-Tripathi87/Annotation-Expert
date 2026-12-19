@@ -17,6 +17,7 @@ from .auth import AuthError, Principal
 from .contracts import (
     ChunkApprovalRequest,
     ChunkRejectRequest,
+    ModelRole,
     Role,
     RunCreateRequest,
     TERMINAL_STATES,
@@ -151,9 +152,7 @@ def create_hosted_app(service: HostedService) -> FastAPI:
             enforce_role(principal, Role.ANNOTATOR)
         except TenantAccessError as exc:
             raise _map_errors(exc) from None
-        artifact = service.model_registry.resolve_role(__import__(
-            "cvat_harness.server.contracts", fromlist=["ModelRole"]
-        ).ModelRole.SPEECH_ASR, principal.organization_id)
+        artifact = service.model_registry.resolve_role(ModelRole.SPEECH_ASR, principal.organization_id)
         return {
             "available": bool(artifact and artifact.status == "approved"),
             "provider": "sarvam" if artifact else None,
