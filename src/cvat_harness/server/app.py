@@ -159,12 +159,19 @@ def create_hosted_app(service: HostedService) -> FastAPI:
             raise _map_errors(exc) from None
         artifact = service.model_registry.resolve_role(ModelRole.SPEECH_ASR, principal.organization_id)
         tts_artifact = service.model_registry.resolve_role(ModelRole.SPEECH_TTS, principal.organization_id)
+        configured_languages = []
+        for language in ("hi-IN", "en-IN", "bn-IN", "gu-IN", "kn-IN", "ml-IN",
+                         "mr-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"):
+            key = "SARVAM_TTS_SPEAKER_" + language.replace("-", "_").upper()
+            if os.environ.get(key) or (language in ("hi-IN", "en-IN") and os.environ.get("SARVAM_TTS_SPEAKER", "shubh_enhi_ads")):
+                configured_languages.append(language)
         return {
             "available": bool(artifact and artifact.status == "approved"),
             "provider": "sarvam" if artifact else None,
             "model_id": artifact.model_id if artifact else None,
             "model_version": artifact.version if artifact else None,
-            "speech_output_available": bool(tts_artifact and tts_artifact.status == "approved"),
+            "speech_output_available": bool(tts_artifact and tts_artifact.status == "approved" and configured_languages),
+            "speech_output_languages": configured_languages,
         }
 
     @api.post("/v1/voice/transcribe")
@@ -230,7 +237,13 @@ def create_hosted_app(service: HostedService) -> FastAPI:
                 principal.organization_id,
                 req.text,
                 language_code=req.language_code,
-                speaker=os.environ.get("SARVAM_TTS_SPEAKER", "shubh_enhi_ads"),
+                speaker=(
+                    os.environ.get("SARVAM_TTS_SPEAKER_" + req.language_code.replace("-", "_").upper())
+                    or (
+                        os.environ.get("SARVAM_TTS_SPEAKER", "shubh_enhi_ads")
+                        if req.language_code in ("hi-IN", "en-IN") else ""
+                    )
+                ),
             )
         except TenantAccessError as exc:
             raise _map_errors(exc) from None
