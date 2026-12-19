@@ -34,15 +34,24 @@ from .db import (
 
 
 def shape_content_digest(shape: dict[str, Any]) -> str:
-    """Canonical digest of a shape's semantic content (ignoring volatile server IDs)."""
-    box = [round(float(v), 2) for v in shape.get("box", [])]
+    """Canonical digest of rectangle, mask or polygon semantics (ignoring volatile server IDs)."""
+    shape_type = str(shape.get("type", "rectangle"))
+    points = shape.get("points")
+    if points is None:
+        points = shape.get("box", [])
+    normalized_points = [
+        int(value) if shape_type == "mask" and float(value).is_integer()
+        else round(float(value), 2)
+        for value in points
+    ]
     attrs = shape.get("attributes", {}) or {}
-    normalized_attrs = {k: attrs[k] for k in sorted(attrs)}
+    normalized_attrs = {key: attrs[key] for key in sorted(attrs)}
     return canonical_digest(
         {
             "frame": int(shape.get("frame", 0)),
             "label": str(shape.get("label", "")),
-            "box": box,
+            "type": shape_type,
+            "points": normalized_points,
             "attributes": normalized_attrs,
         }
     )
@@ -85,24 +94,34 @@ class WritebackService:
 
     def _chunk_payload_shapes(self, chunk: RunChunk, proposals: list[ProposalRecord]) -> list[dict[str, Any]]:
         shapes: list[dict[str, Any]] = []
-        for p in sorted(proposals, key=lambda r: (r.frame, r.object_key)):
-            if p.review_state == "reject":
+        for proposal in sorted(proposals, key=lambda row: (row.frame, row.object_key)):
+            if proposal.review_state == "reject":
                 continue
-            shapes.append(
-                {
-                    "frame": p.frame,
-                    "label": p.label,
-                    "box": [int(v) for v in p.geometry_json],
-                    "attributes": {
-                        "needs_review": p.review_state == "review",
-                        "confidence": round(float(p.score), 3),
-                        "source": p.model_id,
-                        "run_id": chunk.run_id,
-                        "track_id": p.track_id or "",
-                    },
-                }
-            )
+            geometry = proposal.geometry_json
+            if isinstance(geometry, dict):
+                shape_type = str(geometry.get("type", ""))
+                points = list(geometry.get("points", []))
+            else:
+                shape_type = "rectangle"
+                points = [int(value) for value in geometry]
+            if shape_type not in {"rectangle", "mask", "polygon"}:
+                raise WriteConflictError(f"Unsupported staged CVAT geometry type: {shape_type!r}")
+            attributes = {
+                "needs_review": proposal.review_state == "review",
+                "confidence": round(float(proposal.score), 3),
+                "source": "cvat-harness",
+                "run_id": chunk.run_id,
+                "track_id": proposal.track_id or "",
+            }
+            shapes.append({
+                "frame": int(proposal.frame),
+                "label": proposal.label,
+                "type": shape_type,
+                "points": points,
+                "attributes": attributes,
+            })
         return shapes
+
 
     def stage_and_write_chunk(
         self,
