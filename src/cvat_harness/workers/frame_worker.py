@@ -21,6 +21,10 @@ from ..server.events import EventLog
 ProposeFn = Callable[[np.ndarray, int, dict[str, Any]], list[dict[str, Any]]]
 
 
+class WorkerLeaseLost(RuntimeError):
+    """The broker lease is no longer owned by this worker."""
+
+
 def process_run_streaming(
     db: SaaSDatabase,
     events: EventLog,
@@ -29,8 +33,14 @@ def process_run_streaming(
     propose_fn: ProposeFn,
     *,
     crash_after_chunk: int | None = None,
+    lease_is_valid: Callable[[], bool] | None = None,
 ) -> RunState:
     """Execute a queued/running hosted run chunk-by-chunk with durable checkpoints."""
+    def assert_lease() -> None:
+        if lease_is_valid is not None and not lease_is_valid():
+            raise WorkerLeaseLost("Worker lost its queue lease; stopping before checkpoint commit")
+
+    assert_lease()
     with db.Session.begin() as s:
         run = s.get(HostedRun, run_id)
         if run is None:
@@ -97,6 +107,7 @@ def process_run_streaming(
         )
 
     for chunk_index, (c_start, c_end, frames) in enumerate(chunk_iter):
+        assert_lease()
         with db.Session() as s:
             if s.get(HostedRun, run_id).cancel_requested:
                 with db.Session.begin() as s2:
@@ -130,6 +141,7 @@ def process_run_streaming(
         }
 
         for offset, image in enumerate(frames):
+            assert_lease()
             fi = c_start + offset
             raw_cands = propose_fn(image, fi, ctx_info)
             if not raw_cands:
@@ -192,6 +204,7 @@ def process_run_streaming(
 
         # Release frame chunk memory immediately before database commit.
         del frames
+        assert_lease()
 
         write_shapes = [
             {
@@ -219,6 +232,7 @@ def process_run_streaming(
             "track_ids": sorted({p["track_id"] for p in chunk_proposals if p["track_id"]}),
         }
 
+        assert_lease()
         with db.Session.begin() as s:
             chunk = RunChunk(
                 organization_id=org_id,
@@ -270,6 +284,7 @@ def process_run_streaming(
         if crash_after_chunk is not None and chunk_index == crash_after_chunk:
             raise RuntimeError(f"Simulated worker crash after chunk {chunk_index}")
 
+    assert_lease()
     with db.Session.begin() as s:
         run = s.get(HostedRun, run_id)
         run.status = RunState.CHUNK_REVIEW.value
