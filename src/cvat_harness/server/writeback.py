@@ -45,7 +45,10 @@ def shape_content_digest(shape: dict[str, Any]) -> str:
         for value in points
     ]
     attrs = shape.get("attributes", {}) or {}
-    normalized_attrs = {key: attrs[key] for key in sorted(attrs)}
+    normalized_attrs = {
+        key: (str(value).lower() if isinstance(value, bool) else str(value))
+        for key, value in sorted(attrs.items())
+    }
     return canonical_digest(
         {
             "frame": int(shape.get("frame", 0)),
