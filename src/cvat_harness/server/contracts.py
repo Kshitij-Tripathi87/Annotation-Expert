@@ -232,7 +232,7 @@ class RunCreateRequest(StrictModel):
     frame_end: int = Field(ge=0)
     command_text: str = Field(min_length=1, max_length=500)
     input_source: Literal["typed", "voice_confirmed"] = "typed"
-    voice_language_code: Optional[str] = Field(default=None, min_length=2, max_length=16)
+    voice_language_code: Optional[str] = Field(default=None, min_length=2, max_length=16, pattern=r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
     voice_language_probability: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     selection: Optional[SelectionBox] = None
     classes: list[str] = Field(default_factory=list)
