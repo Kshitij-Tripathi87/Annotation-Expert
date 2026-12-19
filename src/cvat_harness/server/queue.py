@@ -340,7 +340,14 @@ class SqsWorkQueue:
         deduplication_id = hashlib.sha256(
             f"{queue_name}:{idempotency_key}".encode("utf-8")
         ).hexdigest()
-        group_id = hashlib.sha256(queue_name.encode("utf-8")).hexdigest()[:64]
+        tenant_scope = str(payload.get("organization_id") or "")
+        project_scope = str(payload.get("project_id") or "")
+        group_seed = (
+            f"{queue_name}:{tenant_scope}:{project_scope}"
+            if tenant_scope and project_scope
+            else f"{queue_name}:{idempotency_key}"
+        )
+        group_id = hashlib.sha256(group_seed.encode("utf-8")).hexdigest()[:64]
         response = self._client.send_message(
             QueueUrl=queue_url,
             MessageBody=json.dumps({
