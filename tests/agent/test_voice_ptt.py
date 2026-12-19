@@ -81,3 +81,26 @@ def test_hosted_capture_encodes_wav_in_memory_without_local_model(monkeypatch):
         assert wav.getframerate() == 16000
         assert wav.getnframes() == 160
         assert wav.getsampwidth() == 2
+
+
+def test_play_wav_uses_sounddevice_without_persisting_audio(monkeypatch):
+    played = {}
+    sd = types.ModuleType("sounddevice")
+    def play(samples, samplerate, blocking):
+        played["samples"] = samples
+        played["samplerate"] = samplerate
+        played["blocking"] = blocking
+    sd.play = play
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
+
+    payload = io.BytesIO()
+    with wave.open(payload, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(22050)
+        wav.writeframes(np.array([0, 1000, -1000], dtype="<i2").tobytes())
+
+    VoiceInput.play_wav(payload.getvalue())
+    assert played["samplerate"] == 22050
+    assert played["blocking"] is True
+    assert played["samples"].shape == (3,)
