@@ -1,0 +1,293 @@
+"""Hosted multi-tenant FastAPI application for Project Vision Harness.
+
+All protected routes require bearer authentication and enforce strict organization/project scope.
+"""
+
+import time
+import uuid
+from typing import Annotated, Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from .auth import AuthError, Principal
+from .contracts import (
+    ChunkApprovalRequest,
+    ChunkRejectRequest,
+    Role,
+    RunCreateRequest,
+    TERMINAL_STATES,
+    TranscriptConfirmRequest,
+)
+from .db import CvatJobRecord, GuidelineRecord, Project
+from .run_service import HostedService
+from .tenancy import TenantAccessError, enforce_project_scope, enforce_role
+from .tool_dispatcher import ToolExecutionContext
+from .writeback import WriteConflictError
+
+
+class AgentRunRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    goal: str = Field(min_length=1, max_length=500)
+    task_id: Optional[int] = Field(default=None, gt=0)
+    job_id: Optional[int] = Field(default=None, gt=0)
+    frame: Optional[int] = Field(default=None, ge=0)
+
+
+def create_hosted_app(service: HostedService) -> FastAPI:
+    api = FastAPI(title="Project Vision Harness API", version="0.2.0")
+    api.state.service = service
+
+    def require_principal(authorization: str = Header(default="")) -> Principal:
+        try:
+            return service.auth.authenticate(authorization)
+        except AuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from None
+
+    CurrentUser = Annotated[Principal, Depends(require_principal)]
+
+    def _map_errors(exc: Exception) -> HTTPException:
+        if isinstance(exc, TenantAccessError):
+            return HTTPException(status_code=403, detail=str(exc))
+        if isinstance(exc, LookupError):
+            return HTTPException(status_code=404, detail=str(exc))
+        if isinstance(exc, WriteConflictError):
+            return HTTPException(status_code=409, detail=str(exc))
+        return HTTPException(status_code=400, detail=str(exc))
+
+    @api.get("/health")
+    def health():
+        return {"ok": True, "service": "project-vision-harness", "version": "0.2.0"}
+
+    @api.get("/ready")
+    def ready():
+        return {"ready": True, "database": "configured", "queue": "configured"}
+
+    @api.get("/v1/me")
+    def me(principal: CurrentUser):
+        return {
+            "user_id": principal.user_id,
+            "organization_id": principal.organization_id,
+            "role": principal.role.value,
+            "project_ids": sorted(principal.project_ids),
+        }
+
+    @api.get("/v1/jobs")
+    def list_jobs(principal: CurrentUser):
+        with service.db.Session() as s:
+            proj_rows = list(
+                s.scalars(
+                    select(Project).where(Project.organization_id == principal.organization_id)
+                ).all()
+            )
+            job_rows = list(
+                s.scalars(
+                    select(CvatJobRecord).where(
+                        CvatJobRecord.organization_id == principal.organization_id,
+                        CvatJobRecord.enabled.is_(True),
+                    )
+                ).all()
+            )
+        allowed_projects = [
+            {"project_id": p.id, "name": p.name, "cvat_project_id": p.cvat_project_id}
+            for p in proj_rows
+            if principal.role == Role.ADMIN or p.id in principal.project_ids
+        ]
+        allowed_jobs = [
+            {
+                "id": j.id,
+                "project_id": j.project_id,
+                "task_id": j.task_id,
+                "job_id": j.job_id,
+                "display_name": j.display_name,
+                "source_id": j.source_id,
+                "frame_start": j.frame_start,
+                "frame_end": j.frame_end,
+            }
+            for j in job_rows
+            if principal.role == Role.ADMIN or j.project_id in principal.project_ids
+        ]
+        return {
+            "organization_id": principal.organization_id,
+            "projects": allowed_projects,
+            "jobs": allowed_jobs,
+        }
+
+    @api.get("/v1/agent/tools")
+    def list_agent_tools(principal: CurrentUser):
+        if service.dispatcher is None:
+            return {"tools": []}
+        return {"tools": service.dispatcher.list_for_agent()}
+
+    @api.post("/v1/agent/run")
+    def run_agent_loop(req: AgentRunRequest, principal: CurrentUser):
+        try:
+            enforce_project_scope(principal, principal.organization_id, req.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        if service.agent_loop is None:
+            raise HTTPException(status_code=503, detail="Agent loop is not configured")
+        trace_id = uuid.uuid4().hex
+        ctx = ToolExecutionContext(
+            organization_id=principal.organization_id,
+            project_id=req.project_id,
+            run_id=f"agent-{trace_id[:12]}",
+            trace_id=trace_id,
+            task_id=req.task_id,
+            job_id=req.job_id,
+            frame=req.frame,
+        )
+        return service.agent_loop.run(req.goal, ctx, principal).model_dump()
+
+    @api.get("/v1/models")
+    def list_models(principal: CurrentUser):
+        return {"models": service.model_registry.list_public(principal.organization_id)}
+
+    @api.post("/v1/runs", status_code=202)
+    def create_run(req: RunCreateRequest, principal: CurrentUser, auto_confirm: bool = Query(default=True)):
+        try:
+            return service.orchestrator.create_and_enqueue_run(principal, req, auto_confirm=auto_confirm)
+        except (TenantAccessError, LookupError, WriteConflictError, ValueError) as exc:
+            raise _map_errors(exc) from None
+
+    @api.get("/v1/runs/{run_id}")
+    def get_run(run_id: str, principal: CurrentUser):
+        try:
+            return service.orchestrator.get_run(principal, run_id)
+        except (TenantAccessError, LookupError) as exc:
+            raise _map_errors(exc) from None
+
+    @api.get("/v1/runs/{run_id}/events")
+    def stream_events(
+        run_id: str,
+        principal: CurrentUser,
+        after: int = Query(default=0, ge=0),
+        follow: bool = Query(default=False),
+        poll_interval: float = Query(default=0.25, ge=0.01, le=5.0),
+        max_polls: int = Query(default=20, ge=1, le=1200),
+    ):
+        try:
+            # Verify access before opening stream.
+            service.orchestrator.get_run(principal, run_id)
+        except (TenantAccessError, LookupError) as exc:
+            raise _map_errors(exc) from None
+
+        def generate():
+            cursor = after
+            polls = 0
+            while True:
+                batch = service.events.list_after(principal.organization_id, run_id, after_sequence=cursor)
+                terminal = False
+                for env in batch:
+                    cursor = env.sequence
+                    yield service.events.format_sse(env)
+                    if env.state in TERMINAL_STATES:
+                        terminal = True
+                if not follow or terminal or polls >= max_polls:
+                    break
+                polls += 1
+                time.sleep(poll_interval)
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @api.post("/v1/runs/{run_id}/transcript/confirm")
+    def confirm_transcript(run_id: str, req: TranscriptConfirmRequest, principal: CurrentUser):
+        try:
+            return service.orchestrator.confirm_transcript(principal, run_id, req.transcript)
+        except (TenantAccessError, LookupError, ValueError) as exc:
+            raise _map_errors(exc) from None
+
+    @api.post("/v1/runs/{run_id}/plan/confirm", status_code=202)
+    def confirm_plan(run_id: str, principal: CurrentUser):
+        try:
+            return service.orchestrator.confirm_plan(principal, run_id)
+        except (TenantAccessError, LookupError, ValueError) as exc:
+            raise _map_errors(exc) from None
+
+    @api.post("/v1/runs/{run_id}/chunks/{chunk_index}/approve")
+    def approve_chunk(run_id: str, chunk_index: int, req: ChunkApprovalRequest, principal: CurrentUser):
+        try:
+            return service.orchestrator.approve_chunk(principal, run_id, chunk_index, req)
+        except (TenantAccessError, LookupError, WriteConflictError, ValueError) as exc:
+            raise _map_errors(exc) from None
+
+    @api.post("/v1/runs/{run_id}/chunks/{chunk_index}/reject")
+    def reject_chunk(run_id: str, chunk_index: int, req: ChunkRejectRequest, principal: CurrentUser):
+        try:
+            return service.orchestrator.reject_chunk(principal, run_id, chunk_index, req.reason)
+        except (TenantAccessError, LookupError, ValueError) as exc:
+            raise _map_errors(exc) from None
+
+    @api.post("/v1/runs/{run_id}/cancel")
+    def cancel_run(run_id: str, principal: CurrentUser):
+        try:
+            return service.orchestrator.cancel_run(principal, run_id)
+        except (TenantAccessError, LookupError) as exc:
+            raise _map_errors(exc) from None
+
+    @api.post("/v1/runs/{run_id}/undo")
+    def undo_run(run_id: str, principal: CurrentUser):
+        try:
+            return service.orchestrator.undo_run(principal, run_id).model_dump()
+        except (TenantAccessError, LookupError, WriteConflictError) as exc:
+            raise _map_errors(exc) from None
+
+    @api.get("/v1/guidelines")
+    def list_guidelines(principal: CurrentUser, project_id: str = Query(...)):
+        with service.db.Session() as s:
+            project = s.get(Project, project_id)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            try:
+                enforce_project_scope(principal, project.organization_id, project.id)
+            except TenantAccessError as exc:
+                raise _map_errors(exc) from None
+            rows = list(
+                s.scalars(
+                    select(GuidelineRecord).where(
+                        GuidelineRecord.organization_id == principal.organization_id,
+                        GuidelineRecord.project_id == project.id,
+                    )
+                ).all()
+            )
+        return [
+            {
+                "id": g.id,
+                "class_name": g.class_name,
+                "text": g.text,
+                "version": g.version,
+                "status": g.status,
+                "approved_by": g.approved_by,
+            }
+            for g in rows
+        ]
+
+    @api.get("/v1/audit")
+    def list_audit(principal: CurrentUser, limit: int = Query(default=100, ge=1, le=500)):
+        try:
+            enforce_role(principal, Role.REVIEWER)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        rows = service.db.list_audit(principal.organization_id, limit=limit)
+        return [
+            {
+                "id": r.id,
+                "actor": r.actor,
+                "action": r.action,
+                "target": r.target,
+                "result": r.result,
+                "trace_id": r.trace_id,
+                "detail": r.detail_json,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ]
+
+    return api

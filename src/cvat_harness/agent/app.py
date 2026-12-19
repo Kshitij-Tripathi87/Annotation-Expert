@@ -54,9 +54,49 @@ def main(argv=None):
     ap.add_argument("--agent-config", default=None,
                     help="agent YAML (defaults to the bundled config)")
     ap.add_argument("--demo", action="store_true", help="use a built-in synthetic task, no CVAT needed")
+    ap.add_argument("--server-url", default=None,
+                    help="connect the thin Windows HUD to the hosted SaaS backend URL (HTTPS or loopback)")
+    ap.add_argument("--token-env", default="PVH_USER_TOKEN",
+                    help="environment variable holding the user's hosted API bearer token")
     ap.add_argument("--demo-frames", type=int, default=None,
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
+    if a.server_url:
+        from PySide6.QtWidgets import QApplication
+        from ..desktop.api_client import HostedApiClient
+        from ..desktop.auth import load_bearer_token
+        from ..desktop.controller import HostedHudController
+        from ..desktop.selection import CalibratedCanvas
+        from ..desktop.settings import DesktopSettings
+        from .ui import CanvasPicker, Hud, Overlay
+        settings = DesktopSettings(server_url=a.server_url, token_env=a.token_env, supervised_only=True)
+        client = HostedApiClient(settings, load_bearer_token(settings.token_env))
+        app = QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(False)
+        overlay, hud = Overlay(), Hud(settings.corner, supervised_only=True)
+        ctl = HostedHudController(client, hud, overlay)
+        try:
+            ctl.connect()
+        except Exception:
+            pass
+        picker = []
+        def start_calibration():
+            if picker:
+                return
+            p = CanvasPicker()
+            picker.append(p)
+            def _on_selected(rect):
+                overlay.set_canvas(rect)
+                w = ctl.ctx.frame_width or rect.width()
+                h = ctl.ctx.frame_height or rect.height()
+                ctl.calibrate(CalibratedCanvas(rect.x(), rect.y(), rect.width(), rect.height()), w, h)
+                picker.clear()
+            p.selected.connect(_on_selected)
+            p.canceled.connect(lambda: (hud.set_status("Canvas calibration canceled."), picker.clear()))
+            p.show_picker()
+        hud.calibrate_clicked.connect(start_calibration)
+        hud.summon()
+        sys.exit(app.exec())
     cfg = load_config(a.config or default_config_path())
     agent_path = a.agent_config or default_agent_config_path()
     with open(agent_path, encoding="utf-8") as f:

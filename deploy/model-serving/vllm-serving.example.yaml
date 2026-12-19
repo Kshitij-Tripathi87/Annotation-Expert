@@ -1,0 +1,30 @@
+# Example vLLM serving reference. Do NOT expose raw vLLM ports publicly.
+# Place behind authenticated private ingress (mTLS or reverse proxy validating API keys on EVERY route).
+deployment_note: >
+  Start with a single allocated enterprise GPU before enabling tensor/pipeline parallelism.
+  Replace all CHANGE_ME fields with vetted, hash-verified artifacts from your internal registry.
+roles:
+  planner_llm:
+    model_id: CHANGE_ME_REGISTERED_LLM
+    version: v1
+    sha256_digest: CHANGE_ME_64_HEX
+    endpoint: https://internal-gateway.example/llm/v1
+    api_key_ref: env://PVH_PLANNER_API_KEY
+    gpu_count: 1
+    max_concurrency: 4
+  verifier_vlm:
+    model_id: CHANGE_ME_REGISTERED_VLM
+    version: v1
+    sha256_digest: CHANGE_ME_64_HEX
+    endpoint: https://internal-gateway.example/vlm/v1
+    api_key_ref: env://PVH_VERIFIER_API_KEY
+    gpu_count: 1
+    max_concurrency: 2
+  detector:
+    model_id: CHANGE_ME_REGISTERED_DETECTOR
+    version: v1
+    sha256_digest: CHANGE_ME_64_HEX
+    endpoint: https://internal-gateway.example/detector/v1
+    api_key_ref: env://PVH_DETECTOR_API_KEY
+    status: provisional
+    note: Replace with vetted specialist detector checkpoint once inventoried.
