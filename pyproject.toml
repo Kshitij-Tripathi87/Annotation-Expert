@@ -7,7 +7,7 @@ name = "cvat-harness"
 version = "0.1.0"
 description = "Backend-agnostic annotation harness for CVAT: propose, clean, verify, route, learn."
 requires-python = ">=3.10"
-dependencies = ["numpy", "scipy", "pillow", "sqlalchemy>=2.0", "pyyaml", "fastapi", "uvicorn", "httpx"]
+dependencies = ["numpy", "scipy", "pillow", "sqlalchemy>=2.0", "pyyaml", "fastapi", "uvicorn", "httpx", "cryptography>=44,<47"]
 
 [project.optional-dependencies]
 cvat = ["cvat-sdk[masks]"]
