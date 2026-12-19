@@ -5,12 +5,13 @@ Builds a ``HostedService`` from environment variables without hardcoded secrets 
 from __future__ import annotations
 
 import os
+import re
 
 from ..cvat_adapter import MockCVAT
 from .app import create_hosted_app
 from .auth import TokenAuthenticator
 from .db import SaaSDatabase
-from .model_registry import ModelRegistry
+from .model_registry import ModelArtifact, ModelRegistry
 from .contracts import ModelRole
 from .voice import sarvam_saaras_artifact
 from .object_store import LocalObjectStore, S3ObjectStore
@@ -34,6 +35,37 @@ def build_app_from_env():
     # Provider keys remain server-side. Register the managed ASR model only when configured.
     if os.environ.get("SARVAM_API_KEY"):
         model_registry.register(sarvam_saaras_artifact())
+
+    # Multilingual task interpretation requires an explicitly pinned planner endpoint.
+    # ModelGateway expects an OpenAI-compatible /chat/completions API.
+    planner_url = os.environ.get("PVH_PLANNER_BASE_URL", "").strip()
+    planner_model = os.environ.get("PVH_PLANNER_MODEL", "").strip()
+    planner_version = os.environ.get("PVH_PLANNER_MODEL_VERSION", "").strip()
+    planner_digest = os.environ.get("PVH_PLANNER_SHA256", "").strip().lower()
+    if planner_url and planner_model and planner_version and re.fullmatch(r"[0-9a-f]{64}", planner_digest):
+        allowed_orgs = frozenset(
+            value.strip()
+            for value in os.environ.get("PVH_PLANNER_ALLOWED_ORGS", "").split(",")
+            if value.strip()
+        )
+        model_registry.register(
+            ModelArtifact(
+                model_id=planner_model,
+                version=planner_version,
+                role=ModelRole.PLANNER_LLM,
+                sha256_digest=planner_digest,
+                architecture="openai_compatible_chat",
+                modality="text_to_text",
+                license=os.environ.get("PVH_PLANNER_LICENSE", "organization-managed"),
+                provenance="pinned-openai-compatible-endpoint",
+                endpoint_url=planner_url,
+                api_key_ref="env://PVH_PLANNER_API_KEY" if os.environ.get("PVH_PLANNER_API_KEY") else "",
+                max_concurrency=int(os.environ.get("PVH_PLANNER_MAX_CONCURRENCY", "8")),
+                timeout_seconds=float(os.environ.get("PVH_PLANNER_TIMEOUT_SECONDS", "20")),
+                status="approved",
+                allowed_orgs=allowed_orgs,
+            )
+        )
     service = build_hosted_service(
         db=db,
         auth=TokenAuthenticator(),
