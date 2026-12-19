@@ -1,6 +1,7 @@
-"""Leased inference worker with run-scoped CVAT adapter resolution."""
+"""Leased inference worker with CVAT routing and lease heartbeat fencing."""
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -8,7 +9,7 @@ from ..server.db import HostedRun, SaaSDatabase
 from ..server.events import EventLog
 from ..server.orchestrator import INFERENCE_QUEUE
 from ..server.queue import WorkQueue
-from .frame_worker import ProposeFn, process_run_streaming
+from .frame_worker import ProposeFn, WorkerLeaseLost, process_run_streaming
 
 
 AdapterResolver = Callable[[str, str], Any]
@@ -51,14 +52,38 @@ class InferenceWorker:
     def process_one(
         self,
         *,
-        lease_seconds: float = 60.0,
+        lease_seconds: float = 120.0,
         crash_after_chunk: int | None = None,
     ) -> bool:
-        """Lease and process one run. Each run resolves its own organization/project CVAT connection."""
+        """Lease one run, heartbeat while processing and stop at safe boundaries on lease loss."""
         message = self.queue.lease(INFERENCE_QUEUE, lease_seconds=lease_seconds)
         if message is None:
             return False
         run_id = str(message.payload["run_id"])
+        heartbeat_stop = threading.Event()
+        lease_lost = threading.Event()
+        heartbeat_interval = max(0.5, min(float(lease_seconds) / 3.0, 20.0))
+
+        def heartbeat() -> None:
+            while not heartbeat_stop.wait(heartbeat_interval):
+                try:
+                    renewed = self.queue.extend(
+                        message.message_id,
+                        message.lease_token,
+                        lease_seconds=lease_seconds,
+                    )
+                except Exception:
+                    renewed = False
+                if not renewed:
+                    lease_lost.set()
+                    return
+
+        heartbeat_thread = threading.Thread(
+            target=heartbeat,
+            name=f"pvh-lease-{message.message_id[:8]}",
+            daemon=True,
+        )
+        heartbeat_thread.start()
         try:
             adapter = self._adapter_for_run(run_id)
             process_run_streaming(
@@ -68,9 +93,19 @@ class InferenceWorker:
                 run_id,
                 self.propose_fn,
                 crash_after_chunk=crash_after_chunk,
+                lease_is_valid=lambda: not lease_lost.is_set(),
             )
-            self.queue.ack(message.message_id, message.lease_token)
+            if lease_lost.is_set():
+                raise WorkerLeaseLost("Queue lease expired before worker completion")
+            if not self.queue.ack(message.message_id, message.lease_token):
+                raise WorkerLeaseLost("Queue rejected acknowledgement because lease ownership changed")
         except Exception:
-            self.queue.nack(message.message_id, message.lease_token, requeue=True)
+            # Once lease ownership is lost, the broker has either reclaimed or reassigned
+            # the message. Never nack or ack with a stale token.
+            if not lease_lost.is_set():
+                self.queue.nack(message.message_id, message.lease_token, requeue=True)
             raise
+        finally:
+            heartbeat_stop.set()
+            heartbeat_thread.join(timeout=max(1.0, heartbeat_interval + 0.5))
         return True
