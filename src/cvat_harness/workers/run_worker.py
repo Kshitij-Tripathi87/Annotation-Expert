@@ -17,7 +17,7 @@ from ..server.bundles import verify_runtime_bundle
 from ..server.db import SaaSDatabase
 from ..server.contracts import ModelRole
 from ..server.events import EventLog
-from ..server.queue import RedisWorkQueue
+from ..server.queue import RedisWorkQueue, SqsWorkQueue
 from ..server.secrets import EnvSecretProvider
 from ..backends.sam3_1 import CheckpointRef, Sam3Backend, Sam3BackendConfig
 from .inference_worker import InferenceWorker
@@ -34,7 +34,7 @@ def _required_env(name: str) -> str:
 
 def _build_worker() -> InferenceWorker:
     database_url = _required_env("PVH_DATABASE_URL")
-    redis_url = _required_env("PVH_REDIS_URL")
+    queue_backend = os.environ.get("PVH_QUEUE_BACKEND", "sqs").strip().lower()
     workspace = Path(_required_env("PVH_WORKER_WORKSPACE")).expanduser().resolve()
     if not workspace.is_dir():
         raise RuntimeError(f"Worker workspace does not exist: {workspace}")
@@ -110,7 +110,15 @@ def _build_worker() -> InferenceWorker:
 
     db = SaaSDatabase(database_url)
     db.create_all()
-    queue = RedisWorkQueue(redis_url)
+    if queue_backend == "sqs":
+        queue = SqsWorkQueue(
+            {"inference": _required_env("PVH_SQS_INFERENCE_QUEUE_URL")},
+            region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"),
+        )
+    elif queue_backend == "redis":
+        queue = RedisWorkQueue(_required_env("PVH_REDIS_URL"))
+    else:
+        raise RuntimeError(f"Unsupported worker queue backend {queue_backend!r}")
     events = EventLog(db)
     secrets = EnvSecretProvider()
     connections = ConnectionFactory(db, secrets)
