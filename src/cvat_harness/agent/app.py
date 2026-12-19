@@ -76,18 +76,21 @@ def main(argv=None):
         app = QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
         overlay, hud = Overlay(), Hud(settings.corner, supervised_only=True)
+        from .voice import VoiceInput
         voice = None
         if a.voice_model_path:
             from pathlib import Path
             model_path = Path(a.voice_model_path).expanduser()
             if model_path.is_dir():
                 try:
-                    from .voice import VoiceInput
                     voice = VoiceInput(str(model_path), device="cpu", language="en", compute_type="int8")
                 except Exception as exc:
-                    hud.set_status(f"Voice model could not be loaded: {exc}")
+                    hud.set_status(f"Local voice model could not be loaded: {exc}")
             else:
-                hud.set_status("Voice model path does not exist; microphone remains disabled.")
+                hud.set_status("Voice model path does not exist; trying hosted multilingual speech.")
+        if voice is None:
+            # Capture-only mode: no workstation ASR weights and no provider key on the client.
+            voice = VoiceInput(model_size=None, device="cpu", language=None)
         ctl = HostedHudController(client, hud, overlay, voice=voice)
         try:
             ctl.connect()
