@@ -3,12 +3,13 @@
 All protected routes require bearer authentication and enforce strict organization/project scope.
 """
 
+import os
 import time
 import uuid
 from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -37,6 +38,10 @@ class AgentRunRequest(BaseModel):
     task_id: Optional[int] = Field(default=None, gt=0)
     job_id: Optional[int] = Field(default=None, gt=0)
     frame: Optional[int] = Field(default=None, ge=0)
+
+class VoiceSpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=600)
+    language_code: str = Field(min_length=2, max_length=12)
 
 
 def create_hosted_app(service: HostedService) -> FastAPI:
@@ -153,11 +158,13 @@ def create_hosted_app(service: HostedService) -> FastAPI:
         except TenantAccessError as exc:
             raise _map_errors(exc) from None
         artifact = service.model_registry.resolve_role(ModelRole.SPEECH_ASR, principal.organization_id)
+        tts_artifact = service.model_registry.resolve_role(ModelRole.SPEECH_TTS, principal.organization_id)
         return {
             "available": bool(artifact and artifact.status == "approved"),
             "provider": "sarvam" if artifact else None,
             "model_id": artifact.model_id if artifact else None,
             "model_version": artifact.version if artifact else None,
+            "speech_output_available": bool(tts_artifact and tts_artifact.status == "approved"),
         }
 
     @api.post("/v1/voice/transcribe")
@@ -212,6 +219,35 @@ def create_hosted_app(service: HostedService) -> FastAPI:
             "model_version": result.model_version,
             "latency_ms": result.latency_ms,
         }
+
+    @api.post("/v1/voice/speak")
+    async def synthesize_voice(req: VoiceSpeakRequest, principal: CurrentUser):
+        """Return a short synthesized WAV response; audio bytes are not persisted."""
+        try:
+            enforce_role(principal, Role.ANNOTATOR)
+            audio, model_id, model_version, latency_ms = await run_in_threadpool(
+                voice_gateway.synthesize,
+                principal.organization_id,
+                req.text,
+                language_code=req.language_code,
+                speaker=os.environ.get("SARVAM_TTS_SPEAKER", "shubh_enhi_ads"),
+            )
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        except VoiceGatewayError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="Hosted speech synthesis is unavailable") from None
+        return Response(
+            content=audio,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-PVH-Speech-Model": model_id,
+                "X-PVH-Speech-Version": model_version,
+                "X-PVH-Speech-Latency-Ms": str(latency_ms),
+            },
+        )
 
     @api.get("/v1/models")
     def list_models(principal: CurrentUser):
