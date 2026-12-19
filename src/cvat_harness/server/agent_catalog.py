@@ -285,13 +285,6 @@ class AgentCatalog:
         if profile.available_vram_mb < 0 or profile.available_ram_mb < 0 or profile.cpu_cores < 1:
             reasons.append("Hardware inventory is invalid.")
 
-        if missing_capabilities or missing_models or (definition.requires_vlm and not profile.vlm_enabled):
-            availability = AgentAvailability.UNAVAILABLE
-        elif reasons:
-            availability = AgentAvailability.DEGRADED
-        else:
-            availability = AgentAvailability.READY
-
         optional_missing = sorted(
             definition.optional_capabilities - profile.installed_capabilities
         )
@@ -303,8 +296,30 @@ class AgentCatalog:
         if optional_models_missing:
             reasons.append("Optional model roles unavailable: " + ", ".join(optional_models_missing))
 
-        # Preserve agent declaration order, but expose only tools installed in the closed registry.
-        installed_tools = tuple(name for name in definition.allowed_tools if name in CLOSED_TOOL_REGISTRY)
+        security_gate_failed = not profile.agent_bundle_verified or not profile.policy_bundle_verified
+        hard_requirements_missing = bool(
+            missing_capabilities
+            or missing_models
+            or (definition.requires_vlm and not profile.vlm_enabled)
+            or (definition.requires_network and not profile.network_available)
+            or profile.available_vram_mb < 0
+            or profile.available_ram_mb < 0
+            or profile.cpu_cores < 1
+        )
+        if security_gate_failed or hard_requirements_missing:
+            availability = AgentAvailability.UNAVAILABLE
+        elif reasons:
+            availability = AgentAvailability.DEGRADED
+        else:
+            availability = AgentAvailability.READY
+
+        # Do not publish tool access for an agent whose required capabilities or signed
+        # runtime/policy have not passed admission. Optional degradation remains usable.
+        installed_tools = (
+            tuple(name for name in definition.allowed_tools if name in CLOSED_TOOL_REGISTRY)
+            if availability != AgentAvailability.UNAVAILABLE
+            else ()
+        )
         return AgentResolution(
             agent_id=definition.agent_id,
             version=definition.version,
