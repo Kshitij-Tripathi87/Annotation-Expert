@@ -54,6 +54,7 @@ def process_run_streaming(
         org_id = run.organization_id
         proj_id = run.project_id
         task_id = run.task_id
+        job_id = run.job_id
         frame_start = run.frame_start
         frame_end = run.frame_end
         chunk_frames = max(1, run.chunk_frames)
@@ -130,8 +131,11 @@ def process_run_streaming(
             "selection": selection,
             "classes": classes or label_names,
             "label_names": label_names,
+            "organization_id": org_id,
+            "project_id": proj_id,
+            "run_id": run_id,
             "task_id": task_id,
-            "job_id": None,
+            "job_id": job_id,
             "frame_start": c_start,
             "frame_end": c_end,
         }
