@@ -365,12 +365,14 @@ class CvatSdkAdapter:
             if len(points) < minimum or (shape_type == "polygon" and len(points) % 2):
                 raise ValueError(f"invalid {shape_type} geometry points")
             attrs = dict(shape.get("attributes", {}) or {})
+            required_attrs = {"run_id", "source", "needs_review", "confidence", "track_id"}
             if not attrs.get("run_id"):
                 raise ValueError("CVAT draft shapes must include run_id for safe ownership and undo")
             specs = self._attribute_specs(task, label_id)
-            if "run_id" not in specs:
+            missing_attrs = sorted(required_attrs - set(specs))
+            if missing_attrs:
                 raise ValueError(
-                    f"CVAT label {label!r} must define a run_id attribute before automated writeback"
+                    f"CVAT label {label!r} is missing required CVAT-HARNESS attributes: {missing_attrs}"
                 )
             encoded_attrs = []
             attr_cls = getattr(models, "AttributeValRequest", None)
