@@ -314,7 +314,7 @@ def test_mask_geometry_survives_proposal_review_cvat_writeback_and_readback(tmp_
         frame_end=1,
         command_text="Annotate the visible part on these frames.",
         classes=["part"],
-        chunk_frames=2,
+        chunk_frames=1,
         idempotency_key="e2e-mask-writeback-001",
     )
     created = client.post("/v1/runs", headers=h, json=req.model_dump(mode="json"))
@@ -347,25 +347,32 @@ def test_mask_geometry_survives_proposal_review_cvat_writeback_and_readback(tmp_
 
     run = client.get(f"/v1/runs/{run_id}", headers=h).json()
     assert run["status"] == "CHUNK_REVIEW"
-    proposals = run["chunks"][0]["proposals"]
-    assert len(proposals) == 2
-    assert all(item["geometry_json"]["type"] == "mask" for item in proposals)
-    assert all(len(item["geometry_json"]["points"]) > 4 for item in proposals)
+    assert len(run["chunks"]) == 2
+    first_proposals = run["chunks"][0]["proposals"]
+    second_proposals = run["chunks"][1]["proposals"]
+    assert len(first_proposals) == len(second_proposals) == 1
+    assert first_proposals[0]["geometry_json"]["type"] == "mask"
+    assert second_proposals[0]["geometry_json"]["type"] == "mask"
+    assert first_proposals[0]["track_id"] == second_proposals[0]["track_id"]
+    assert len(first_proposals[0]["geometry_json"]["points"]) > 4
+    assert len(second_proposals[0]["geometry_json"]["points"]) > 4
 
-    chunk = run["chunks"][0]
-    approval = client.post(
-        f"/v1/runs/{run_id}/chunks/0/approve",
-        headers=h,
-        json=ChunkApprovalRequest(
-            payload_digest=chunk["payload_digest"],
-            base_revision=chunk["base_revision"],
-            nonce="nonce-mask-approve-001",
-        ).model_dump(),
-    )
-    assert approval.status_code == 200
-    result = approval.json()
-    assert result["write_receipt"]["state"] == "verified"
-    assert result["readback"]["matched"] is True
+    for chunk_index, nonce in ((0, "nonce-mask-approve-001"), (1, "nonce-mask-approve-002")):
+        chunk = run["chunks"][chunk_index]
+        approval = client.post(
+            f"/v1/runs/{run_id}/chunks/{chunk_index}/approve",
+            headers=h,
+            json=ChunkApprovalRequest(
+                payload_digest=chunk["payload_digest"],
+                base_revision=chunk["base_revision"],
+                nonce=nonce,
+            ).model_dump(),
+        )
+        assert approval.status_code == 200
+        result = approval.json()
+        assert result["write_receipt"]["state"] == "verified"
+        assert result["readback"]["matched"] is True
+        run = result["run"]
 
     annotation_rows = [
         row for frame in range(2)
@@ -375,3 +382,4 @@ def test_mask_geometry_survives_proposal_review_cvat_writeback_and_readback(tmp_
     assert len(annotation_rows) == 2
     assert all(row["type"] == "mask" for row in annotation_rows)
     assert all(row["points"][-4:] for row in annotation_rows)
+    assert annotation_rows[0]["attributes"]["track_id"] == annotation_rows[1]["attributes"]["track_id"]
