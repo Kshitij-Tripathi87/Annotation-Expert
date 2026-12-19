@@ -42,6 +42,12 @@ class Overlay(QWidget):
         self.progress: Optional[tuple[int, int, int]] = None      # frame, done, total
         self.active = False
         self.note = ""
+        self.aligned = True  # set False when alignment is unknown to avoid drawing wrong boxes
+
+    def set_aligned(self, aligned: bool) -> None:
+        """Hide overlay boxes whenever alignment is unknown or uncertain."""
+        self.aligned = bool(aligned)
+        self.update()
 
     # -- state
     def set_canvas(self, rect: QRect) -> None:
@@ -77,6 +83,8 @@ class Overlay(QWidget):
         return QRectF(ox + x1 * s, oy + y1 * s, (x2 - x1) * s, (y2 - y1) * s)
 
     def paintEvent(self, _):
+        if not self.aligned:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self.active or self.shapes:
@@ -186,19 +194,19 @@ def QPointF_(x, y):
 
 
 STYLE = """
-QLabel { color: #e9f6f8; } QLabel#dim { color: #95b8c0; font-size: 11px; }
-QLabel#title { font-size: 13px; font-weight: 600; color: #f1fbfc; }
-QLabel#badge { background: rgba(68, 224, 235, 38); color: #7ff0f7; border: 1px solid rgba(68, 224, 235, 110); border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600; }
-QLabel#preview { background: rgba(241, 196, 15, 45); color: #ffe08a; border: 1px solid rgba(241, 196, 15, 140); border-radius: 6px; padding: 2px 6px; font-size: 10px; font-weight: 700; }
-QLineEdit { background: rgba(9, 20, 24, 210); color: #eef9fb; border: 1px solid rgba(68, 224, 235, 80); border-radius: 9px; padding: 6px 8px; }
-QPushButton { background: rgba(22, 46, 54, 220); color: #e9f6f8; border: 1px solid rgba(68, 224, 235, 90); border-radius: 9px; padding: 6px 9px; font-size: 12px; }
-QPushButton:hover { background: rgba(34, 68, 79, 235); }
-QPushButton#go { background: #0f766e; border-color: #2dd4bf; }
-QPushButton#stop { background: #8c2f2f; border-color: #d95c5c; }
+QLabel { color: #aebdca; font-size: 12px; } QLabel#dim { color: #95a9b9; font-size: 11px; }
+QLabel#title { font-size: 12px; font-weight: 700; color: #ffffff; }
+QLabel#badge { background: rgba(74, 168, 255, 32); color: #7cc0ff; border: 1px solid rgba(74, 168, 255, 110); border-radius: 6px; padding: 1px 5px; font-size: 10px; font-weight: 600; }
+QLabel#preview { background: rgba(245, 166, 35, 42); color: #ffd080; border: 1px solid rgba(245, 166, 35, 140); border-radius: 6px; padding: 2px 6px; font-size: 10px; font-weight: 700; }
+QLineEdit { background: #0b1520; color: #e8eef3; border: 1px solid #2c4a5f; border-radius: 9px; padding: 6px 9px; font-size: 12px; }
+QPushButton { background: #1a2c3d; color: #e8eef3; border: 1px solid #2c4a5f; border-radius: 9px; padding: 5px 10px; font-size: 12px; }
+QPushButton:hover { background: #22394e; }
+QPushButton#go { background: #125c53; border-color: #2dd4bf; }
+QPushButton#stop { background: #5a2430; border-color: #8a3a49; }
 QPushButton#icon { padding: 4px 6px; font-size: 11px; }
-QProgressBar { background: rgba(9, 20, 24, 180); border: 1px solid rgba(68, 224, 235, 65); border-radius: 4px; height: 6px; text-align: center; }
-QProgressBar::chunk { background: #44e0eb; border-radius: 3px; }
-QCheckBox { color: #95b8c0; }
+QProgressBar { background: #0b1520; border: 1px solid #2c4a5f; border-radius: 5px; height: 8px; text-align: center; }
+QProgressBar::chunk { background: #4aa8ff; border-radius: 4px; }
+QCheckBox { color: #aebdca; }
 """
 
 
@@ -239,11 +247,11 @@ class Hud(QWidget):
         self.supervised_badge.setVisible(supervised_only)
         head.addWidget(self.dot); head.addWidget(t); head.addWidget(self.supervised_badge); head.addStretch()
         self.btn_cal = QPushButton("Calibrate"); self.btn_cal.setObjectName("icon"); self.btn_cal.clicked.connect(self.calibrate_clicked)
-        self.btn_settings = QPushButton("⚙"); self.btn_settings.setObjectName("icon"); self.btn_settings.setFixedWidth(28)
+        self.btn_settings = QPushButton("⚙"); self.btn_settings.setObjectName("icon"); self.btn_settings.setFixedWidth(24)
         self.btn_settings.setToolTip("Settings"); self.btn_settings.clicked.connect(self.settings_clicked)
-        self.btn_compact = QPushButton("–"); self.btn_compact.setObjectName("icon"); self.btn_compact.setFixedWidth(26)
+        self.btn_compact = QPushButton("–"); self.btn_compact.setObjectName("icon"); self.btn_compact.setFixedWidth(24)
         self.btn_compact.setToolTip("Collapse / expand"); self.btn_compact.clicked.connect(self.toggle_compact)
-        self.btn_close = QPushButton("✕"); self.btn_close.setObjectName("icon"); self.btn_close.setFixedWidth(28); self.btn_close.clicked.connect(self.hide)
+        self.btn_close = QPushButton("✕"); self.btn_close.setObjectName("icon"); self.btn_close.setFixedWidth(24); self.btn_close.clicked.connect(self.hide)
         head.addWidget(self.btn_cal); head.addWidget(self.btn_settings); head.addWidget(self.btn_compact); head.addWidget(self.btn_close)
         v.addLayout(head)
 
@@ -333,10 +341,10 @@ class Hud(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # Compact dark-teal translucent top-right capsule matching the visual reference.
-        p.setBrush(QColor(15, 29, 34, 232))
-        p.setPen(QPen(QColor(68, 224, 235, 165), 1.5))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 18, 18)
+        # Compact dark-navy capsule matching the approved reference HUD.
+        p.setBrush(QColor(16, 28, 41, 244))
+        p.setPen(QPen(QColor(44, 90, 115, 220), 1.5))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 16, 16)
 
     # -- placement
     def place(self, screen_rect: Optional[QRect] = None) -> None:
