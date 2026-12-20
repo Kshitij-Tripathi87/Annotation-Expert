@@ -398,12 +398,11 @@ class LocalScreenAgent(QObject):
             except Exception:
                 pass
 
-        # Honest deterministic context string (strictly grounded before optional Sarvam chat phrasing).
-        hint = "CVAT session detected. " if is_cvat else ""
-        base_context = (
-            f"{hint}Window: {win_label}. Resolution: {w}x{h} pixels. "
-            f"Modality: {modality}, {info.bit_depth}-bit, contrast span {contrast}."
-        )
+        # Honest, natural spoken context (no raw log-dump phrasing).
+        if is_cvat:
+            base_context = f"You have CVAT open on {win_label}, showing {modality} imagery ({w} by {h}, {info.bit_depth}-bit)."
+        else:
+            base_context = f"Looking at {win_label}, {modality} view ({w} by {h}, {info.bit_depth}-bit)."
         cloud_voice_allowed = bool(getattr(self.settings.privacy, "allow_cloud_voice", False))
         if (
             self.chat_brain is not None
@@ -418,10 +417,10 @@ class LocalScreenAgent(QObject):
                     return ("CVAT · Sarvam" if is_cvat else "Sarvam reply"), spoken
             except Exception:
                 pass
-        reply = (
-            f"{base_context} "
-            "No local vision model server is running yet, so start LM Studio or Ollama on localhost for full visual descriptions."
-        )
+        if is_cvat:
+            reply = f"Looks like you've got {win_label} open — {modality} view. Whenever you're ready, just tell me what you'd like to check."
+        else:
+            reply = f"I see {win_label} up on your screen right now, looking like {modality} imagery. If you want detailed scene descriptions offline, connect a local vision model when you're ready."
         self._last_screen_summary = reply
         return ("CVAT detected" if is_cvat else "Screen perceived"), reply
 
@@ -469,11 +468,11 @@ class LocalScreenAgent(QObject):
                     subtitle="Verbal confirmation alone cannot authorize actions.",
                     meta="Nothing executed",
                 )
-                self._speak("Nothing is pending on-screen review. Verbal confirmation alone cannot run an action.")
+                self._speak("Nothing's waiting on your okay right now — just tell me what you'd like to do first, and I'll put it up on screen to check.")
                 return
             if challenge.is_expired():
                 self._on_confirmation_expired()
-                self._speak("That confirmation expired. Please request the action again.")
+                self._speak("That confirmation timed out. Go ahead and ask again whenever you're ready.")
                 return
             self.confirm_pending_action(method="dual_factor_verbal", verbal_phrase=cleaned)
             return
@@ -481,7 +480,7 @@ class LocalScreenAgent(QObject):
         if intent == "clear_overlay":
             if self.overlay is not None:
                 self.overlay.clear()
-            self._on_result_ready("Overlay cleared", "Overlay cleared.")
+            self._on_result_ready("Overlay cleared", "Done — cleared those off your screen.")
             return
         if intent == "confirm_action":
             challenge = self._issue_local_challenge(cleaned)
@@ -498,7 +497,7 @@ class LocalScreenAgent(QObject):
                 expires_in_seconds=challenge.ttl_seconds,
                 step_index=2,
             )
-            self._speak(f"Please confirm on screen: {cleaned}")
+            self._speak(f"Please confirm on screen when you're ready — {cleaned}")
             return
         self._run_screen_analysis_async(cleaned)
 
@@ -514,10 +513,10 @@ class LocalScreenAgent(QObject):
         count = stats["count"]
         modality = "thermal" if stats["modality"] == "thermal_ir" else "RGB"
         if count == 0:
-            return "No regions found", f"No high-contrast {modality} candidate regions stood out on screen."
+            return "No regions found", f"Nothing high-contrast really jumped out in that {modality} frame."
         reply = (
-            f"Highlighted {count} candidate {modality} region{'s' if count != 1 else ''} for review. "
-            "These are heuristic local masks, not a trained detector. Say clear overlay to hide them."
+            f"I put up {count} rough {modality} highlight{'s' if count != 1 else ''} for you to check — "
+            "just quick local previews, not a trained detector. Say clear overlay whenever you want them gone."
         )
         return f"{count} region{'s' if count != 1 else ''} overlaid", reply
 

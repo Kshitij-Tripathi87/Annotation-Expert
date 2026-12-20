@@ -210,7 +210,11 @@ class VoiceGateway:
                 language_code=language_code,
                 model="bulbul:v4-flash",
                 speaker=speaker,
-                speech_sample_rate=22050,
+                pace=0.98,
+                temperature=0.75,
+                loudness=1.05,
+                speech_sample_rate=24000,
+                enable_preprocessing=True,
                 output_audio_codec="wav",
             )
             audios = self._field(response, "audios", [])

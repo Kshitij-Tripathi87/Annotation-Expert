@@ -65,7 +65,11 @@ class VoiceSettings:
     provider: str = "local"  # local | sarvam
     sarvam_stt_mode: str = "codemix"
     sarvam_tts_language: str = "en-IN"
-    sarvam_tts_speaker: str = "simran_en_customer"
+    sarvam_tts_speaker: str = "simran_en_conversation"
+    sarvam_tts_pace: float = 0.98
+    sarvam_tts_temperature: float = 0.75
+    sarvam_tts_pitch: float = 0.0
+    sarvam_tts_sample_rate: int = 24000
     sarvam_chat_enabled: bool = True
     wake_word_enabled: bool = False  # opt-in toggle for enterprise privacy
     wake_phrase: str = "hey vision"

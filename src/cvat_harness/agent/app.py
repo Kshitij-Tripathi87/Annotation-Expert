@@ -281,6 +281,10 @@ def main(argv=None):
                 tts = SarvamVoiceTts(
                     language_code=user_cfg.voice.sarvam_tts_language,
                     speaker=user_cfg.voice.sarvam_tts_speaker,
+                    pace=user_cfg.voice.sarvam_tts_pace,
+                    temperature=user_cfg.voice.sarvam_tts_temperature,
+                    pitch=user_cfg.voice.sarvam_tts_pitch,
+                    sample_rate=user_cfg.voice.sarvam_tts_sample_rate,
                 )
                 if user_cfg.voice.sarvam_chat_enabled:
                     chat_brain = SarvamConversationBrain()

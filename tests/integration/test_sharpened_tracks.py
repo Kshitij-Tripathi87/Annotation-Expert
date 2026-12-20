@@ -75,7 +75,7 @@ def test_track1_salient_screen_segmentation_overlay_confirm_clear_and_tts_error(
             break
         time.sleep(0.02)
     assert len(ov.shapes) == 2
-    assert any("heuristic local masks" in s for s in tts.spoken)
+    assert any("not a trained detector" in s for s in tts.spoken)
 
     # Clear overlay removes painted regions immediately.
     agent.handle_transcript("Clear overlay")

@@ -6,6 +6,7 @@ external downloads, and zero shell-injection exposure exist.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import threading
@@ -13,6 +14,8 @@ from collections.abc import Callable
 from typing import Protocol
 
 MAX_TTS_CHARS = 600
+_MARKDOWN_NOISE_RE = re.compile(r"[*_`#]+")
+_BULLET_PREFIX_RE = re.compile(r"(?m)^\s*[-•]\s+")
 
 
 class TtsEngine(Protocol):
@@ -24,8 +27,11 @@ class TtsEngine(Protocol):
 
 
 def sanitize_spoken_text(text: str, *, max_chars: int = MAX_TTS_CHARS) -> str:
-    """Normalize and cap text before passing to local TTS."""
-    cleaned = " ".join((text or "").replace("\x00", " ").split()).strip()
+    """Strip markdown artifacts and normalize whitespace so TTS speaks naturally."""
+    raw = (text or "").replace("\x00", " ")
+    raw = _BULLET_PREFIX_RE.sub("", raw)
+    raw = _MARKDOWN_NOISE_RE.sub("", raw)
+    cleaned = " ".join(raw.split()).strip()
     if len(cleaned) > max_chars:
         cleaned = cleaned[: max_chars - 1].rstrip() + "…"
     return cleaned
@@ -57,7 +63,9 @@ class SilentTts:
 
 
 class WindowsSapiTts:
-    """Built-in Windows SAPI5 offline TTS worker with immediate barge-in termination."""
+    """Basic built-in Windows SAPI5 offline fallback (mechanical timbre; zero downloads)."""
+
+    is_neural = False
 
     def __init__(self, *, voice_name: str = "", rate: int = 0) -> None:
         self.voice_name = voice_name.strip()

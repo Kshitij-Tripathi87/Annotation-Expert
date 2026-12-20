@@ -9,10 +9,12 @@ from __future__ import annotations
 import base64
 import io
 import os
+import re
 import threading
 import time
 import wave
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +25,45 @@ from .voice import EmptyAudioError, VoiceDeviceError, VoiceError, _load_sounddev
 
 DEFAULT_STT_MODEL = "saaras:v4"
 DEFAULT_TTS_MODEL = "bulbul:v4-flash"
-DEFAULT_TTS_SPEAKER = "simran_en_customer"
+DEFAULT_TTS_SPEAKER = "simran_en_conversation"
 DEFAULT_TTS_LANGUAGE = "en-IN"
+DEFAULT_TTS_SAMPLE_RATE = 24000
+DEFAULT_TTS_PACE = 0.98
+DEFAULT_TTS_TEMPERATURE = 0.75
 DEFAULT_CHAT_MODEL = "sarvam-105b-conversations"
+
+CONVERSATIONAL_SPEAKERS: tuple[str, ...] = (
+    "simran_en_conversation",
+    "aparna_en_companion",
+    "dev_en_conversational",
+    "amelia_en_conversational",
+    "sophia_en_conversational",
+    "roopa_en_conversational",
+    "sanchita_en_companion",
+    "ishita_enhi_companion",
+    "shubh_enhi_companion",
+    "simran_enhi_companion",
+)
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'\u201c])")
+
+
+def split_into_spoken_sentences(text: str, *, max_chunk_chars: int = 220) -> list[str]:
+    """Split a reply into natural spoken sentence chunks for fast first-audio pipelining."""
+    clean = sanitize_spoken_text(text)
+    if not clean:
+        return []
+    raw_parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(clean) if p.strip()]
+    if not raw_parts:
+        return [clean]
+    # Merge tiny opener fragments (e.g. "Got it.") with the following short sentence so cadence stays fluid.
+    chunks: list[str] = []
+    for part in raw_parts:
+        if chunks and len(chunks[-1]) < 24 and len(chunks[-1]) + 1 + len(part) <= max_chunk_chars:
+            chunks[-1] = f"{chunks[-1]} {part}"
+        else:
+            chunks.append(part)
+    return chunks
 
 
 def load_sarvam_api_key(env_path: str | Path | None = None) -> str:
@@ -228,7 +266,9 @@ class SarvamVoiceStt:
 
 
 class SarvamVoiceTts:
-    """Natural voice reply via Sarvam ``bulbul:v4-flash`` with instant barge-in ``stop()``."""
+    """Natural human-paced voice reply via Sarvam ``bulbul:v4-flash`` with pipelined playback."""
+
+    is_neural = True
 
     def __init__(
         self,
@@ -236,8 +276,12 @@ class SarvamVoiceTts:
         api_key: str | None = None,
         language_code: str = DEFAULT_TTS_LANGUAGE,
         speaker: str = DEFAULT_TTS_SPEAKER,
-        pace: float = 1.0,
-        sample_rate: int = 22050,
+        pace: float = DEFAULT_TTS_PACE,
+        temperature: float = DEFAULT_TTS_TEMPERATURE,
+        pitch: float = 0.0,
+        loudness: float = 1.05,
+        sample_rate: int = DEFAULT_TTS_SAMPLE_RATE,
+        enable_preprocessing: bool = True,
         sd_module: Any | None = None,
         client_factory: Callable[[], Any] | None = None,
     ) -> None:
@@ -245,12 +289,17 @@ class SarvamVoiceTts:
         self.language_code = language_code
         self.speaker = speaker
         self.pace = max(0.5, min(2.0, float(pace)))
+        self.temperature = max(0.01, min(1.0, float(temperature)))
+        self.pitch = max(-0.5, min(0.5, float(pitch)))
+        self.loudness = max(0.1, min(2.5, float(loudness)))
         self.sample_rate = int(sample_rate)
+        self.enable_preprocessing = bool(enable_preprocessing)
         self._sd = sd_module
         self._client_factory = client_factory
         self._lock = threading.Lock()
         self._speaking = False
         self._cancelled = False
+        self._generation = 0
 
     @property
     def is_speaking(self) -> bool:
@@ -258,29 +307,28 @@ class SarvamVoiceTts:
             return self._speaking
 
     def list_voices(self) -> list[str]:
-        return [
-            "simran_en_customer",
-            "simran_en_conversation",
-            "dev_en_conversational",
-            "ishita_enhi_companion",
-            "shubh_enhi_companion",
-            "shubh_enhi_ads",
-        ]
+        return list(CONVERSATIONAL_SPEAKERS)
 
     def synthesize_wav(self, text: str) -> bytes:
         clean = sanitize_spoken_text(text)
         if not clean:
             raise ValueError("Cannot synthesize empty text")
         client = self._client_factory() if self._client_factory else _make_client(self._api_key)
-        resp = client.text_to_speech.convert(
-            text=clean,
-            language_code=self.language_code,
-            model=DEFAULT_TTS_MODEL,
-            speaker=self.speaker,
-            pace=self.pace,
-            speech_sample_rate=self.sample_rate,
-            output_audio_codec="wav",
-        )
+        kwargs: dict[str, Any] = {
+            "text": clean,
+            "language_code": self.language_code,
+            "model": DEFAULT_TTS_MODEL,
+            "speaker": self.speaker,
+            "pace": self.pace,
+            "temperature": self.temperature,
+            "loudness": self.loudness,
+            "speech_sample_rate": self.sample_rate,
+            "enable_preprocessing": self.enable_preprocessing,
+            "output_audio_codec": "wav",
+        }
+        if abs(self.pitch) > 1e-4:
+            kwargs["pitch"] = self.pitch
+        resp = client.text_to_speech.convert(**kwargs)
         audios = resp.get("audios", []) if isinstance(resp, dict) else getattr(resp, "audios", [])
         if not audios:
             raise VoiceError("Sarvam TTS returned no audio")
@@ -288,6 +336,7 @@ class SarvamVoiceTts:
 
     def stop(self) -> None:
         with self._lock:
+            self._generation += 1
             self._cancelled = True
             self._speaking = False
         try:
@@ -297,6 +346,16 @@ class SarvamVoiceTts:
         except Exception:
             pass
 
+    def _decode_pcm(self, wav_bytes: bytes) -> tuple[np.ndarray, int]:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+            channels = wav.getnchannels()
+            rate = wav.getframerate()
+            frames = wav.readframes(wav.getnframes())
+        samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+        if channels == 2:
+            samples = samples.reshape(-1, 2)
+        return samples, rate
+
     def speak(
         self,
         text: str,
@@ -304,37 +363,45 @@ class SarvamVoiceTts:
         on_done: Callable[[], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
-        clean = sanitize_spoken_text(text)
-        if not clean:
+        sentences = split_into_spoken_sentences(text)
+        if not sentences:
             if on_done is not None:
                 on_done()
             return
         self.stop()
         with self._lock:
+            self._generation += 1
+            gen = self._generation
             self._cancelled = False
             self._speaking = True
 
+        def _is_stale() -> bool:
+            with self._lock:
+                return self._cancelled or self._generation != gen
+
         def _worker() -> None:
             try:
-                wav_bytes = self.synthesize_wav(clean)
-                with self._lock:
-                    if self._cancelled:
-                        return
-                with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
-                    channels = wav.getnchannels()
-                    rate = wav.getframerate()
-                    frames = wav.readframes(wav.getnframes())
-                samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
-                if channels == 2:
-                    samples = samples.reshape(-1, 2)
                 sd = self._sd if self._sd is not None else _load_sounddevice()
-                sd.play(samples, samplerate=rate, blocking=True)
+                # Pipeline synthesis: start sentence N+1 while sentence N plays for natural human turn-taking.
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="pvh-tts-pf") as pool:
+                    next_future = pool.submit(self.synthesize_wav, sentences[0])
+                    for idx in range(len(sentences)):
+                        if _is_stale():
+                            return
+                        wav_bytes = next_future.result()
+                        if idx + 1 < len(sentences) and not _is_stale():
+                            next_future = pool.submit(self.synthesize_wav, sentences[idx + 1])
+                        if _is_stale():
+                            return
+                        samples, rate = self._decode_pcm(wav_bytes)
+                        sd.play(samples, samplerate=rate, blocking=True)
             except Exception as exc:
-                if on_error is not None:
+                if not _is_stale() and on_error is not None:
                     on_error(f"Sarvam voice playback failed: {exc}")
             finally:
                 with self._lock:
-                    self._speaking = False
+                    if self._generation == gen:
+                        self._speaking = False
                 if on_done is not None:
                     on_done()
 
@@ -342,19 +409,21 @@ class SarvamVoiceTts:
 
 
 class SarvamConversationBrain:
-    """Grounded conversational assistant powered by ``sarvam-105b-conversations``."""
+    """Warm, grounded conversational partner powered by ``sarvam-105b-conversations``."""
 
     def __init__(
         self,
         *,
         api_key: str | None = None,
         model: str = DEFAULT_CHAT_MODEL,
-        max_history_turns: int = 4,
+        max_history_turns: int = 8,
+        temperature: float = 0.65,
         client_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._api_key = api_key
         self.model = model
         self.max_history_turns = max(1, int(max_history_turns))
+        self.temperature = max(0.0, min(1.0, float(temperature)))
         self._client_factory = client_factory
         self._history: list[dict[str, str]] = []
         self._lock = threading.Lock()
@@ -368,10 +437,14 @@ class SarvamConversationBrain:
         if not clean_prompt:
             return ""
         system_msg = (
-            "You are Project Vision, a concise voice assistant running on an enterprise workstation. "
-            "Answer in 1 to 2 short spoken-friendly sentences (no markdown bullets or asterisks). "
-            "State ONLY facts supported by the provided Screen Context below; never invent objects, "
-            "bounding boxes, or CVAT annotations that are not listed.\n"
+            "You are Project Vision, a warm, sharp teammate sitting right next to the annotator. "
+            "Talk naturally like one human speaking to another — use contractions (I'm, you've, looks like, that's), "
+            "easy conversational rhythm, and 1 to 2 short spoken sentences. "
+            "Never use markdown, bullet lists, asterisks, or robotic status dumps. "
+            "Never read out pixel dimensions, bit depth, or contrast numbers unless the user asks for them.\n"
+            "If the user greets you or chats casually, reply warmly and briefly. "
+            "Stay 100% honest: state ONLY facts backed by Screen Context below, and never invent objects, "
+            "boxes, or CVAT annotations that aren't listed.\n"
             f"Screen Context: {screen_context}"
         )
         with self._lock:
@@ -381,12 +454,15 @@ class SarvamConversationBrain:
         resp = client.chat.completions(
             model=self.model,
             messages=messages,
-            temperature=0.2,
-            max_tokens=160,
+            temperature=self.temperature,
+            max_tokens=180,
         )
         answer = str(resp.choices[0].message.content or "").strip()
         if answer:
             with self._lock:
                 self._history.append({"role": "user", "content": clean_prompt})
                 self._history.append({"role": "assistant", "content": answer})
+                cap = self.max_history_turns * 2
+                if len(self._history) > cap:
+                    self._history = self._history[-cap:]
         return answer
