@@ -39,6 +39,38 @@ class MockCVAT:
         self.tasks[task_id] = {"frames": frames, "human": human or {}, "gold": gold or {},
                                "predicted": {}, "current": {}, "annotations": {}}
 
+    def get_frame(self, task_id: int, frame: int) -> np.ndarray:
+        return self.tasks[task_id]["frames"][int(frame)]
+
+    def get_label_names(self, task_id: int) -> list[str]:
+        seen: set[str] = set()
+        t = self.tasks[task_id]
+        for bucket in (t.get("gold", {}), t.get("human", {})):
+            for shapes in bucket.values():
+                for s in shapes:
+                    if s.get("label"):
+                        seen.add(str(s["label"]))
+        for ann in t.get("annotations", {}).values():
+            if ann.get("label"):
+                seen.add(str(ann["label"]))
+        return sorted(seen)
+
+    def inspect_task_metadata(self, task_id: int) -> dict:
+        t = self.tasks[task_id]
+        frames = t["frames"]
+        h, w = (int(frames[0].shape[0]), int(frames[0].shape[1])) if frames else (0, 0)
+        return {
+            "task_id": int(task_id),
+            "name": f"mock-task-{task_id}",
+            "frame_count": len(frames),
+            "frame_width": w,
+            "frame_height": h,
+            "labels": self.get_label_names(task_id),
+            "missing_harness_attributes": [],
+            "writable_canary": True,
+            "dimension": "2d",
+        }
+
     def get_frames(self, task_id):
         return self.tasks[task_id]["frames"]
 
@@ -314,6 +346,80 @@ class CvatSdkAdapter:
             for label in self._labels(task)
             if self._get(label, "name")
         )
+
+    def inspect_task_metadata(self, task_id: int) -> dict:
+        """Inspect CVAT task schema, frame bounds, and required harness write attributes."""
+        required_attrs = {"run_id", "source", "needs_review", "confidence", "track_id"}
+        task = self._task(task_id)
+        labels_raw = self._labels(task)
+        label_names = sorted(str(self._get(lbl, "name")) for lbl in labels_raw if self._get(lbl, "name"))
+        missing_by_label: dict[str, list[str]] = {}
+        for lbl in labels_raw:
+            lname = str(self._get(lbl, "name") or "")
+            if not lname:
+                continue
+            lid = self._get(lbl, "id")
+            specs = self._attribute_specs(task, lid)
+            missing = sorted(required_attrs - set(specs))
+            if missing:
+                missing_by_label[lname] = missing
+        info = task.get_frames_info() if hasattr(task, "get_frames_info") else []
+        first_w = int(self._get(info[0], "width", 0)) if info else 0
+        first_h = int(self._get(info[0], "height", 0)) if info else 0
+        dim = str(self._get(task, "dimension", "2d") or "2d").lower()
+        return {
+            "task_id": int(task_id),
+            "name": str(self._get(task, "name", f"task-{task_id}")),
+            "frame_count": len(info),
+            "frame_width": first_w,
+            "frame_height": first_h,
+            "labels": label_names,
+            "missing_harness_attributes": missing_by_label,
+            "writable_canary": bool(label_names) and not missing_by_label,
+            "dimension": dim,
+        }
+
+    def ensure_project_and_task(
+        self,
+        *,
+        project_name: str,
+        task_name: str,
+        labels: list[str],
+        image_paths: list[str],
+        with_harness_attributes: bool = False,
+        dimension: str = "2d",
+    ) -> dict:
+        """Create a CVAT project/task for defense dataset provisioning (optional harness attrs)."""
+        from cvat_sdk import models
+
+        def _label_spec(name: str) -> dict:
+            attrs = []
+            if with_harness_attributes:
+                attrs = [
+                    {"name": "run_id", "mutable": False, "input_type": "text", "default_value": "", "values": [""]},
+                    {"name": "source", "mutable": False, "input_type": "text", "default_value": "agent", "values": ["agent"]},
+                    {"name": "needs_review", "mutable": True, "input_type": "checkbox", "default_value": "true", "values": ["false", "true"]},
+                    {"name": "confidence", "mutable": False, "input_type": "text", "default_value": "0.0", "values": ["0.0"]},
+                    {"name": "track_id", "mutable": False, "input_type": "text", "default_value": "", "values": [""]},
+                ]
+            return {"name": name, "attributes": attrs}
+
+        proj = self.client.projects.create(
+            spec=models.ProjectWriteRequest(
+                name=project_name,
+                labels=[models.PatchedLabelRequest(**_label_spec(lbl)) for lbl in labels],
+            )
+        )
+        task = self.client.tasks.create_from_data(
+            spec=models.TaskWriteRequest(
+                name=task_name,
+                project_id=int(proj.id),
+            ),
+            resources=[str(p) for p in image_paths],
+        )
+        jobs = list(task.get_jobs()) if hasattr(task, "get_jobs") else []
+        job_id = int(self._get(jobs[0], "id", 0)) if jobs else 0
+        return {"project_id": int(proj.id), "task_id": int(task.id), "job_id": job_id, "dimension": dimension}
 
     def existing_shapes(self, task_id, frame):
         task = self._task(task_id)

@@ -68,6 +68,11 @@ def main(argv=None):
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
     if a.ui_preview:
+        from pathlib import Path
+        if sys.platform == "win32" and not os.environ.get("QT_QPA_FONTDIR"):
+            win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+            if win_fonts.is_dir():
+                os.environ["QT_QPA_FONTDIR"] = str(win_fonts)
         from PySide6.QtWidgets import QApplication
         from ..desktop.user_settings import load_user_settings
         from .ui import Hud

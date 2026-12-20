@@ -86,7 +86,26 @@ class CvatJobRecord(SaaSBase):
     source_id: Mapped[str] = mapped_column(String(128), default="default")
     frame_start: Mapped[int] = mapped_column(Integer, default=0)
     frame_end: Mapped[int] = mapped_column(Integer, default=0)
+    task_kind: Mapped[str] = mapped_column(String(16), default="2d")
+    modality: Mapped[str] = mapped_column(String(32), default="rgb")
+    license_tier: Mapped[str] = mapped_column(String(32), default="research_verify")
+    writable_canary: Mapped[bool] = mapped_column(Boolean, default=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class ApiTokenRecord(SaaSBase):
+    """Persistent SHA-256 hashed bearer token record loaded by ``server/asgi.py`` at startup."""
+
+    __tablename__ = "pvh_api_token"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_id)
+    token_digest: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    organization_id: Mapped[str] = mapped_column(String(64), index=True)
+    role: Mapped[str] = mapped_column(String(32), default="annotator")
+    project_ids_json: Mapped[Any] = mapped_column(JSON, default=list)
+    subject: Mapped[str] = mapped_column(String(200), default="")
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 

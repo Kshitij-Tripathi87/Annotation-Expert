@@ -330,3 +330,36 @@ class EventEnvelope(BaseModel):
     payload_digest: str
     trace_id: str
     timestamp: str
+
+
+class EnvironmentPerceptionRequest(StrictModel):
+    origin: str = Field(default="", max_length=256)
+    task_id: Optional[int] = Field(default=None, gt=0)
+    job_id: Optional[int] = Field(default=None, gt=0)
+    frame: int = Field(default=0, ge=0)
+    window_title: str = Field(default="", max_length=300)
+    url: str = Field(default="", max_length=500)
+
+
+class EnvironmentPerceptionResponse(BaseModel):
+    authorized: bool
+    project_id: Optional[str] = None
+    task_id: Optional[int] = None
+    job_id: Optional[int] = None
+    display_name: str = ""
+    task_kind: str = "2d"
+    modality: str = "unknown"
+    license_tier: str = "research_verify"
+    write_mode: Literal["readonly_sample", "writable_canary", "unauthorized"] = "readonly_sample"
+    frame: int = 0
+    frame_count: int = 0
+    frame_width: int = 0
+    frame_height: int = 0
+    bit_depth: int = 8
+    needs_agc: bool = False
+    labels: list[str] = Field(default_factory=list)
+    existing_annotations: int = 0
+    missing_harness_attributes: Any = Field(default_factory=dict)
+    online_models: dict[str, str] = Field(default_factory=dict)
+    summary: str = ""
+    provenance: str = "deterministic_rules"

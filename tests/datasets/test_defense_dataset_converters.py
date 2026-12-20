@@ -1,0 +1,235 @@
+"""Tests for defense multi-sensor dataset catalog, CVAT converters, and safety validators."""
+from __future__ import annotations
+
+import json
+import math
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from cvat_harness.datasets import (
+    DATASET_CATALOG,
+    LicensePolicyError,
+    LicenseTier,
+    TaskKind,
+    assert_homogeneous_task_media,
+    assert_license_allowed,
+    build_2d_contextual_zip,
+    build_3d_option2_zip,
+    build_jsonl_manifest,
+    export_cvat_xml_1_1,
+    export_generic_tsv_audio,
+    inspect_and_normalize_thermal,
+    load_anti_uav_sequence,
+    load_coco_slice,
+    load_cvat_xml_1_1,
+    load_voc_slice,
+    load_yolo_slice,
+    validate_3d_archive_sidecars,
+    validate_and_normalize_pcd,
+    validate_cvat_backup_zip,
+)
+
+
+def _save_gray_u8(path: Path, w: int = 80, h: int = 64) -> None:
+    arr = np.full((h, w), 90, dtype=np.uint8)
+    arr[20:40, 30:55] = 220
+    Image.fromarray(arr).save(path)
+
+
+def test_license_segregation_and_catalog_metadata():
+    assert DATASET_CATALOG["hit_uav"].license_tier == LicenseTier.PERMISSIVE_COMMERCIAL
+    assert DATASET_CATALOG["simuletic_swarm"].license_tier == LicenseTier.PERMISSIVE_COMMERCIAL
+    assert DATASET_CATALOG["itu_acoustic_drone"].license_tier == LicenseTier.PERMISSIVE_COMMERCIAL
+    assert DATASET_CATALOG["nuscenes_mini"].license_tier == LicenseTier.NON_COMMERCIAL_EVAL
+    assert DATASET_CATALOG["simuletic_tank"].license_tier == LicenseTier.NON_COMMERCIAL_EVAL
+    assert DATASET_CATALOG["lasher"].has_regional_download_friction is True
+    assert DATASET_CATALOG["anti_uav"].low_light_enhance_default is False
+
+    assert_license_allowed(LicenseTier.PERMISSIVE_COMMERCIAL, commercial_target=True)
+    with pytest.raises(LicensePolicyError):
+        assert_license_allowed(LicenseTier.NON_COMMERCIAL_EVAL, commercial_target=True)
+    with pytest.raises(LicensePolicyError):
+        assert_license_allowed(LicenseTier.RESEARCH_VERIFY, commercial_target=True)
+
+
+def test_strict_2d_3d_audio_task_separation():
+    assert assert_homogeneous_task_media(["a.jpg", "b.png"], TaskKind.IMAGE_2D) == TaskKind.IMAGE_2D
+    assert assert_homogeneous_task_media(["0001.pcd"], TaskKind.LIDAR_3D) == TaskKind.LIDAR_3D
+    assert assert_homogeneous_task_media(["clip.wav"], TaskKind.AUDIO_1D) == TaskKind.AUDIO_1D
+    with pytest.raises(ValueError, match="prohibits mixing"):
+        assert_homogeneous_task_media(["a.jpg", "0001.pcd"])
+
+
+def test_thermal_14bit_agc_detection_and_rgb_passthrough():
+    raw_14 = np.full((40, 60), 2000, dtype=np.uint16)
+    raw_14[10:25, 20:40] = 12000
+    ir_info = inspect_and_normalize_thermal(raw_14)
+    assert ir_info.bit_depth == 14
+    assert ir_info.needs_agc is True
+    assert ir_info.is_thermal_like is True
+    assert ir_info.normalized_u8.dtype == np.uint8
+    assert ir_info.normalized_u8.shape == (40, 60, 3)
+    assert int(ir_info.normalized_u8.max()) == 255
+
+    rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+    rgb[..., 0] = 200
+    rgb[..., 2] = 40
+    rgb_info = inspect_and_normalize_thermal(rgb)
+    assert rgb_info.needs_agc is False
+    assert rgb_info.is_thermal_like is False
+
+
+def test_pcd_sanitizer_normalizes_doubles_ascii_intensity_and_nans(tmp_path: Path):
+    ascii_bad = (
+        "# .PCD v0.7\n"
+        "VERSION 0.7\n"
+        "FIELDS x y z intensity rgb\n"
+        "SIZE 8 8 8 4 4\n"
+        "TYPE F F F F U\n"
+        "COUNT 1 1 1 1 1\n"
+        "WIDTH 3\n"
+        "HEIGHT 1\n"
+        "POINTS 3\n"
+        "DATA ascii\n"
+        "1.0 2.0 3.0 127.5 16711680\n"
+        "nan 0.0 1.0 255.0 65280\n"
+        "4.0 5.0 6.0 255.0 255\n"
+    ).encode("ascii")
+    cleaned, report = validate_and_normalize_pcd(ascii_bad, output_path=tmp_path / "clean.pcd")
+    assert report["input_points"] == 3
+    assert report["output_points"] == 2
+    assert report["dropped_non_finite"] == 1
+    assert "normalized_float64_to_float32" in report["issues_fixed"]
+    assert "converted_ascii_to_binary" in report["issues_fixed"]
+    assert "dropped_ascii_color_field" in report["issues_fixed"]
+    assert "scaled_intensity_to_unit_range" in report["issues_fixed"]
+    assert b"SIZE 4 4 4 4\n" in cleaned
+    assert b"DATA binary\n" in cleaned
+
+
+def test_3d_option2_zip_and_sidecar_invertibility_check(tmp_path: Path):
+    pcd = tmp_path / "0001.pcd"
+    pcd.write_text(
+        "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 1\nHEIGHT 1\nPOINTS 1\nDATA ascii\n1 2 3\n",
+        encoding="utf-8",
+    )
+    img = tmp_path / "cam0.png"
+    _save_gray_u8(img)
+    good_k = [[500.0, 0.0, 40.0], [0.0, 500.0, 32.0], [0.0, 0.0, 1.0]]
+    good_e = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
+    out_zip = tmp_path / "scene3d.zip"
+    _, reports = build_3d_option2_zip(
+        [{"stem": "0001", "pcd": pcd, "contexts": [{"image": img, "intrinsic_matrix": good_k, "extrinsic_matrix": good_e}]}],
+        out_zip,
+    )
+    assert len(reports) == 1
+    extract_dir = tmp_path / "ext"
+    with zipfile.ZipFile(out_zip) as zf:
+        zf.extractall(extract_dir)
+    assert validate_3d_archive_sidecars(extract_dir) == []
+
+    # Singular intrinsic matrix must be rejected.
+    bad_k = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    with pytest.raises(ValueError, match="invertible"):
+        build_3d_option2_zip(
+            [{"stem": "0001", "pcd": pcd, "contexts": [{"image": img, "intrinsic_matrix": bad_k, "extrinsic_matrix": good_e}]}],
+            tmp_path / "bad.zip",
+        )
+
+
+def test_coco_obb_voc_yolo_anti_uav_cvat_xml_tsv_and_manifests(tmp_path: Path):
+    img = tmp_path / "0001.png"
+    _save_gray_u8(img, 100, 80)
+
+    # 1. COCO (HBB + rotated OBB + DontCare filtered)
+    coco_json = tmp_path / "coco.json"
+    coco_json.write_text(
+        json.dumps(
+            {
+                "images": [{"id": 1, "file_name": "0001.png", "width": 100, "height": 80}],
+                "categories": [{"id": 1, "name": "car"}, {"id": 2, "name": "DontCare"}],
+                "annotations": [
+                    {"id": 10, "image_id": 1, "category_id": 1, "bbox": [10, 12, 30, 20]},
+                    {"id": 11, "image_id": 1, "category_id": 1, "bbox": [50, 40, 20, 10, math.pi / 4]},
+                    {"id": 12, "image_id": 1, "category_id": 2, "bbox": [0, 0, 10, 10]},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    coco_slice = load_coco_slice(coco_json, tmp_path)
+    assert coco_slice.frames[0].modality_hint == "thermal_ir"
+    assert len(coco_slice.frames[0].annotations) == 2
+    assert coco_slice.frames[0].annotations[1].shape_type == "polygon"
+    xml = export_cvat_xml_1_1(coco_slice)
+    parsed = load_cvat_xml_1_1(xml)
+    assert parsed["version"] == "1.1"
+    assert len(parsed["images"][0]["shapes"]) == 2
+
+    # 2. Pascal VOC XML
+    voc_dir = tmp_path / "voc"
+    voc_dir.mkdir()
+    (voc_dir / "0001.xml").write_text(
+        "<annotation><filename>0001.png</filename><object><name>person</name>"
+        "<bndbox><xmin>5</xmin><ymin>6</ymin><xmax>25</xmax><ymax>36</ymax></bndbox></object>"
+        "<object><name>DontCare</name><bndbox><xmin>0</xmin><ymin>0</ymin><xmax>5</xmax><ymax>5</ymax></bndbox></object></annotation>",
+        encoding="utf-8",
+    )
+    voc_slice = load_voc_slice(voc_dir, tmp_path)
+    assert voc_slice.labels == ["person"]
+    assert len(voc_slice.frames[0].annotations) == 1
+
+    # 3. YOLO
+    yolo_dir = tmp_path / "yolo"
+    (yolo_dir / "images").mkdir(parents=True)
+    (yolo_dir / "labels").mkdir()
+    _save_gray_u8(yolo_dir / "images" / "uav0.png", 100, 100)
+    (yolo_dir / "data.yaml").write_text("names: [tank, drone, soldier, people]\n", encoding="utf-8")
+    (yolo_dir / "labels" / "uav0.txt").write_text("1 0.5 0.5 0.2 0.1\n", encoding="utf-8")
+    yolo_slice = load_yolo_slice(yolo_dir)
+    assert yolo_slice.frames[0].annotations[0].label == "drone"
+    assert yolo_slice.frames[0].annotations[0].points == [40.0, 45.0, 60.0, 55.0]
+
+    # 4. Anti-UAV sequence (exist=0 preserved)
+    seq_dir = tmp_path / "anti"
+    seq_dir.mkdir()
+    _save_gray_u8(seq_dir / "0001.png", 100, 80)
+    _save_gray_u8(seq_dir / "0002.png", 100, 80)
+    (seq_dir / "IR_label.json").write_text(
+        json.dumps({"exist": [1, 0], "gt_rect": [[10, 15, 20, 10], [0, 0, 0, 0]]}),
+        encoding="utf-8",
+    )
+    anti = load_anti_uav_sequence(seq_dir)
+    assert anti.frames[0].present is True and len(anti.frames[0].annotations) == 1
+    assert anti.frames[1].present is False and len(anti.frames[1].annotations) == 0
+    vxml = export_cvat_xml_1_1(anti)
+    vparsed = load_cvat_xml_1_1(vxml)
+    assert len(vparsed["tracks"]) == 1
+
+    # 5. 2D contextual related_images zip, Generic TSV audio, JSONL manifest, Backup zip check
+    ctx_img = tmp_path / "rgb_ctx.png"
+    _save_gray_u8(ctx_img)
+    ctx_zip = build_2d_contextual_zip([(img, [ctx_img])], tmp_path / "paired.zip")
+    with zipfile.ZipFile(ctx_zip) as zf:
+        assert "related_images/0001.png/rgb_ctx.png" in zf.namelist()
+    tsv = export_generic_tsv_audio([{"start": 0.0, "end": 1.5, "label": "drone"}])
+    assert "0.000\t1.500\tdrone" in tsv
+    mfile = build_jsonl_manifest(
+        media_type="images",
+        items=[{"name": "0001", "extension": ".png", "width": 100, "height": 80}],
+        output_path=tmp_path / "manifest.jsonl",
+    )
+    assert mfile.read_text(encoding="utf-8").splitlines()[0] == '{"version": "1.1"}'
+
+    bzip = tmp_path / "backup.zip"
+    with zipfile.ZipFile(bzip, "w") as zf:
+        zf.writestr("project.json", json.dumps({"name": "tier1-smoke"}))
+        zf.writestr("task_1/task.json", json.dumps({"name": "hit-uav"}))
+        zf.writestr("task_1/annotations.json", json.dumps([]))
+        zf.writestr("task_1/data/0001.png", img.read_bytes())
+    summary = validate_cvat_backup_zip(bzip)
+    assert summary == {"kind": "project", "name": "tier1-smoke", "task_count": 1, "lightweight": False}

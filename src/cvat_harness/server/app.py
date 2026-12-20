@@ -14,10 +14,13 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from ..datasets.validators import inspect_and_normalize_thermal
 from .auth import AuthError, Principal
 from .contracts import (
     ChunkApprovalRequest,
     ChunkRejectRequest,
+    EnvironmentPerceptionRequest,
+    EnvironmentPerceptionResponse,
     ModelRole,
     Role,
     RunCreateRequest,
@@ -114,6 +117,10 @@ def create_hosted_app(service: HostedService) -> FastAPI:
                 "source_id": j.source_id,
                 "frame_start": j.frame_start,
                 "frame_end": j.frame_end,
+                "task_kind": j.task_kind,
+                "modality": j.modality,
+                "license_tier": j.license_tier,
+                "writable_canary": bool(j.writable_canary),
             }
             for j in job_rows
             if principal.role == Role.ADMIN or j.project_id in principal.project_ids
@@ -123,6 +130,113 @@ def create_hosted_app(service: HostedService) -> FastAPI:
             "projects": allowed_projects,
             "jobs": allowed_jobs,
         }
+
+    @api.post("/v1/perception/discover", response_model=EnvironmentPerceptionResponse)
+    def discover_environment(req: EnvironmentPerceptionRequest, principal: CurrentUser):
+        """Perceive active CVAT task/job metadata, visual modality, writeability, and online models."""
+        with service.db.Session() as s:
+            q = select(CvatJobRecord).where(
+                CvatJobRecord.organization_id == principal.organization_id,
+                CvatJobRecord.enabled.is_(True),
+            )
+            if req.task_id is not None:
+                q = q.where(CvatJobRecord.task_id == req.task_id)
+            if req.job_id is not None:
+                q = q.where(CvatJobRecord.job_id == req.job_id)
+            candidates = list(s.scalars(q).all())
+        job = next(
+            (j for j in candidates if principal.role == Role.ADMIN or j.project_id in principal.project_ids),
+            None,
+        )
+        online_models: dict[str, str] = {}
+        for role in (ModelRole.PLANNER_LLM, ModelRole.CONTEXT_VLM, ModelRole.DETECTOR, ModelRole.SEGMENTER, ModelRole.SPEECH_ASR):
+            art = service.model_registry.resolve_role(role, principal.organization_id)
+            if art is not None and art.status == "approved":
+                online_models[role.value] = f"{art.model_id}:{art.version}"
+        if job is None:
+            return EnvironmentPerceptionResponse(
+                authorized=False,
+                task_id=req.task_id,
+                job_id=req.job_id,
+                frame=req.frame,
+                write_mode="unauthorized",
+                online_models=online_models,
+                summary=f"Task {req.task_id} / Job {req.job_id} is not registered or authorized for this operator.",
+            )
+        try:
+            ad = service.writeback._adapter_for(principal.organization_id, job.project_id)
+        except Exception:
+            ad = service.adapter
+        frame_count = max(0, int(job.frame_end) - int(job.frame_start) + 1)
+        frame_w = 0
+        frame_h = 0
+        bit_depth = 8
+        needs_agc = False
+        labels: list[str] = []
+        existing = 0
+        missing_attrs: dict[str, list[str]] = {}
+        modality = job.modality
+        task_kind = job.task_kind
+        writable = bool(job.writable_canary)
+        if ad is not None:
+            if hasattr(ad, "inspect_task_metadata"):
+                meta = ad.inspect_task_metadata(job.task_id)
+                frame_count = int(meta.get("frame_count", frame_count))
+                frame_w = int(meta.get("frame_width", 0))
+                frame_h = int(meta.get("frame_height", 0))
+                labels = list(meta.get("labels", []))
+                raw_missing = meta.get("missing_harness_attributes", {})
+                missing_attrs = raw_missing if isinstance(raw_missing, dict) else {}
+                writable = writable and bool(meta.get("writable_canary", False))
+                if meta.get("dimension") == "3d":
+                    task_kind = "3d"
+            if task_kind in {"2d", "video"} and hasattr(ad, "get_frame"):
+                try:
+                    frame_idx = min(max(0, req.frame), max(0, frame_count - 1))
+                    img = ad.get_frame(job.task_id, frame_idx)
+                    info = inspect_and_normalize_thermal(img)
+                    frame_h, frame_w = int(img.shape[0]), int(img.shape[1])
+                    bit_depth = info.bit_depth
+                    needs_agc = info.needs_agc
+                    if modality in {"", "rgb"} and info.is_thermal_like:
+                        modality = "thermal_ir"
+                except Exception:
+                    pass
+            if hasattr(ad, "read_annotations"):
+                try:
+                    existing = len(ad.read_annotations(job.task_id, req.frame))
+                except Exception:
+                    existing = 0
+        write_mode = "writable_canary" if writable else "readonly_sample"
+        summary = (
+            f"{job.display_name} · {task_kind.upper()} · modality={modality} · "
+            f"{frame_w}×{frame_h} ({bit_depth}-bit{' AGC' if needs_agc else ''}) · "
+            f"labels={labels or ['none']} · license={job.license_tier} · {write_mode} · "
+            f"models={list(online_models) or ['deterministic_only']}"
+        )
+        return EnvironmentPerceptionResponse(
+            authorized=True,
+            project_id=job.project_id,
+            task_id=job.task_id,
+            job_id=job.job_id,
+            display_name=job.display_name,
+            task_kind=task_kind,
+            modality=modality,
+            license_tier=job.license_tier,
+            write_mode=write_mode,
+            frame=req.frame,
+            frame_count=frame_count,
+            frame_width=frame_w,
+            frame_height=frame_h,
+            bit_depth=bit_depth,
+            needs_agc=needs_agc,
+            labels=labels,
+            existing_annotations=existing,
+            missing_harness_attributes=missing_attrs,
+            online_models=online_models,
+            summary=summary,
+            provenance="deterministic_rules",
+        )
 
     @api.get("/v1/agent/tools")
     def list_agent_tools(principal: CurrentUser):

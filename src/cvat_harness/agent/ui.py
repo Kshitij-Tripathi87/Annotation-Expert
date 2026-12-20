@@ -8,8 +8,8 @@ from __future__ import annotations
 import threading
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit,
                                QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
@@ -92,11 +92,35 @@ class Overlay(QWidget):
         f = QFont(); f.setPointSize(9); f.setBold(True); p.setFont(f)
         for sh in self.shapes:
             col = COLORS.get(sh.get("decision", "pending"), COLORS["pending"])
-            r = self._map(sh["box"])
-            p.setPen(QPen(col, 2))
-            fill = QColor(col); fill.setAlpha(36)
-            p.setBrush(fill)
-            p.drawRect(r)
+            fill = QColor(col); fill.setAlpha(48)
+            r = None
+            mask_rle = sh.get("mask")
+            if isinstance(mask_rle, dict) and mask_rle.get("encoding") == "row-major-background-first-v1":
+                from ..geometry import decode_mask_rle
+                import numpy as np
+
+                bitmap = decode_mask_rle(mask_rle)
+                mh, mw = bitmap.shape
+                rgba = np.zeros((mh, mw, 4), dtype=np.uint8)
+                rgba[bitmap] = (col.red(), col.green(), col.blue(), 88)
+                qimg = QImage(rgba.data, mw, mh, mw * 4, QImage.Format.Format_RGBA8888).copy()
+                dst = self._map((0, 0, self.image_size[0], self.image_size[1]))
+                p.drawImage(dst, qimg)
+            poly_pts = sh.get("polygon")
+            if poly_pts and len(poly_pts) >= 3:
+                mapped_pts = []
+                for pt in poly_pts:
+                    px, py = float(pt[0]), float(pt[1])
+                    tl = self._map((px, py, px + 1, py + 1)).topLeft()
+                    mapped_pts.append(tl)
+                p.setPen(QPen(col, 2)); p.setBrush(fill)
+                p.drawPolygon(QPolygonF(mapped_pts))
+            if sh.get("box"):
+                r = self._map(sh["box"])
+                p.setPen(QPen(col, 2)); p.setBrush(QColor(col.red(), col.green(), col.blue(), 36) if not mask_rle and not poly_pts else Qt.BrushStyle.NoBrush)
+                p.drawRect(r)
+            if r is None:
+                continue
             tag = f'{sh["label"]}' + (f' #{sh["track"][:4]}' if sh.get("track") else "") + \
                   (f' {sh["confidence"]:.2f}' if sh.get("confidence") is not None else "")
             tw = p.fontMetrics().horizontalAdvance(tag) + 8
@@ -221,6 +245,7 @@ class Hud(QWidget):
     ptt_released = Signal()
     calibrate_clicked = Signal()
     select_object_clicked = Signal()
+    perceive_clicked = Signal()
     settings_clicked = Signal()
     undo_clicked = Signal()
     transcript_confirmed = Signal(str)
@@ -286,9 +311,12 @@ class Hud(QWidget):
         bv.addWidget(self.level_bar)
 
         actions_row = QHBoxLayout(); actions_row.setSpacing(5)
+        self.btn_perceive = QPushButton("Perceive")
+        self.btn_perceive.setToolTip("Inspect open CVAT browser window, schema, modality, and online models")
+        self.btn_perceive.clicked.connect(self.perceive_clicked)
         self.btn_select = QPushButton("Select object")
         self.btn_select.clicked.connect(self.select_object_clicked)
-        actions_row.addWidget(self.btn_select); actions_row.addStretch()
+        actions_row.addWidget(self.btn_perceive); actions_row.addWidget(self.btn_select); actions_row.addStretch()
         bv.addLayout(actions_row)
 
         # mode choice

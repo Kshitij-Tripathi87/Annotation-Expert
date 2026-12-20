@@ -66,6 +66,54 @@ class HostedApiClient:
         with self._client() as c:
             return self._unwrap(c.get("/v1/jobs"))
 
+    def discover_environment(
+        self,
+        *,
+        origin: str = "",
+        task_id: int | None = None,
+        job_id: int | None = None,
+        frame: int = 0,
+        window_title: str = "",
+        url: str = "",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "origin": origin,
+            "task_id": task_id,
+            "job_id": job_id,
+            "frame": frame,
+            "window_title": window_title,
+            "url": url,
+        }
+        with self._client() as c:
+            return self._unwrap(c.post("/v1/perception/discover", json=payload))
+
+    def list_agent_tools(self) -> dict[str, Any]:
+        with self._client() as c:
+            return self._unwrap(c.get("/v1/agent/tools"))
+
+    def run_agent(
+        self,
+        *,
+        project_id: str,
+        goal: str,
+        task_id: int | None = None,
+        job_id: int | None = None,
+        frame: int | None = None,
+    ) -> dict[str, Any]:
+        with self._client() as c:
+            return self._unwrap(
+                c.post(
+                    "/v1/agent/run",
+                    json={
+                        "project_id": project_id,
+                        "goal": goal,
+                        "task_id": task_id,
+                        "job_id": job_id,
+                        "frame": frame,
+                    },
+                )
+            )
+
     def voice_status(self) -> dict[str, Any]:
         with self._client() as c:
             return self._unwrap(c.get("/v1/voice/status"))

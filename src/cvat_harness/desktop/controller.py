@@ -63,6 +63,8 @@ class HostedHudController(QObject):
         hud.chunk_answered.connect(self._on_chunk_decision)
         hud.stop_clicked.connect(self.stop_run)
         hud.undo_clicked.connect(self.undo_run)
+        if hasattr(hud, "perceive_clicked"):
+            hud.perceive_clicked.connect(self.perceive_environment)
         if hasattr(hud, "ptt_pressed"):
             hud.ptt_pressed.connect(self.on_ptt_press)
             hud.ptt_released.connect(self.on_ptt_release)
@@ -145,6 +147,60 @@ class HostedHudController(QObject):
             self.hud.context.setText(self.ctx.format_line())
             self.hud.set_status("Context changed; previous selection invalidated.")
         return changed
+
+    def perceive_environment(self, browser_provider: Any = None) -> dict[str, Any]:
+        """Perceive open CVAT browser window + server-side schema, modality, and online models."""
+        from .browser_bridge import detect_active_cvat_window
+
+        detected = detect_active_cvat_window(browser_provider)
+        origin = detected.origin if detected else ""
+        url = detected.url if detected else ""
+        title = detected.window_title if detected else ""
+        task_id = detected.task_id if (detected and detected.task_id is not None) else self.ctx.task_id
+        job_id = detected.job_id if (detected and detected.job_id is not None) else self.ctx.job_id
+        frame = detected.frame if (detected and detected.task_id is not None) else int(self.ctx.frame or 0)
+        info = self.client.discover_environment(
+            origin=origin,
+            task_id=task_id,
+            job_id=job_id,
+            frame=frame,
+            window_title=title,
+            url=url,
+        )
+        if info.get("authorized"):
+            self.ctx.update(
+                project_id=info.get("project_id"),
+                task_id=info.get("task_id"),
+                job_id=info.get("job_id"),
+                frame=info.get("frame", frame),
+                frame_width=info.get("frame_width") or self.ctx.frame_width,
+                frame_height=info.get("frame_height") or self.ctx.frame_height,
+                source=ContextSource.API_CONFIRMED,
+            )
+            if info.get("frame_width") and info.get("frame_height"):
+                self.overlay.set_image_size(int(info["frame_width"]), int(info["frame_height"]))
+            self.hud.context.setText(info.get("summary") or self.ctx.format_line())
+            self.hud.set_status(
+                f"Perceived {info.get('modality', 'unknown')} ({info.get('write_mode', 'readonly_sample')})."
+            )
+        else:
+            self.hud.set_status(info.get("summary") or "Active CVAT job is not authorized.")
+        return info
+
+    def analyze_current_frame(self, goal: str = "Inspect and analyze the current frame") -> dict[str, Any]:
+        """Run the bounded multi-step specialist loop (/v1/agent/run) without writing CVAT."""
+        if not self.ctx.project_id:
+            raise ValueError("Perceive or select an authorized project before analyzing")
+        trace = self.client.run_agent(
+            project_id=self.ctx.project_id,
+            goal=goal,
+            task_id=self.ctx.task_id,
+            job_id=self.ctx.job_id,
+            frame=self.ctx.frame,
+        )
+        summary = trace.get("final_summary") or trace.get("clarification_question") or trace.get("status", "")
+        self.hud.set_status(summary)
+        return trace
 
     def calibrate(self, canvas: CalibratedCanvas, image_width: int, image_height: int) -> None:
         self.canvas = canvas

@@ -1,0 +1,54 @@
+# Multi-Class Military UAV Object Detection (tank, drone, soldier, people; CVAT -> YOLO)
+org: defense_military_uav
+database_url: "sqlite:///pvh_military_uav.db"
+dataset_id: military_uav_yolo
+modality: rgb_aerial
+license_tier: research_verify
+low_light_enhance: false
+
+classes:
+  - name: tank
+    prompt: "Armored tracked combat vehicle / main battle tank from aerial view."
+    min_area: 16
+    max_area_frac: 0.65
+    aspect_range: [0.2, 6.0]
+  - name: drone
+    prompt: "Rotary or fixed-wing UAV / drone in sky or ground clutter."
+    min_area: 10
+    max_area_frac: 0.35
+    aspect_range: [0.2, 6.0]
+  - name: soldier
+    prompt: "Uniformed military personnel visible from aerial view."
+    min_area: 12
+    max_area_frac: 0.30
+    aspect_range: [0.15, 5.0]
+    confusable: [people]
+  - name: people
+    prompt: "Non-combatant / general person silhouette."
+    min_area: 12
+    max_area_frac: 0.30
+    aspect_range: [0.15, 5.0]
+    confusable: [soldier]
+
+proposers:
+  - backend: vlm_boxes
+    params: {name: aerial_vlm, base_url_env: PVH_DETECTOR_URL, model_env: PVH_DETECTOR_MODEL, api_key_env: PVH_DETECTOR_API_KEY}
+verifier:
+  backend: openai_compat
+  params: {base_url_env: PVH_VERIFIER_URL, model_env: PVH_VERIFIER_MODEL, api_key_env: PVH_VERIFIER_API_KEY}
+embedder:
+  backend: color_hist
+
+routing:
+  accept_conf: 0.85
+  reject_conf: 0.90
+  track_vote_margin: 0.65
+
+geometry: {context_margin: 0.30, nms_iou: 0.50, link_iou: 0.25}
+cvat:
+  backend: sdk
+  params: {host: "${CVAT_HOST}", token: "${CVAT_TOKEN}"}
+
+guideline_seeds:
+  - {class_name: null, kind: global, text: "Distinguish soldier vs people only when equipment/context supports it; otherwise mark for human review."}
+mine_min_count: 3

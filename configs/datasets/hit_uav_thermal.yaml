@@ -1,0 +1,53 @@
+# HIT-UAV High-Altitude Infrared Thermal Dataset (CC-BY-4.0, permissive commercial)
+org: defense_hit_uav
+database_url: "sqlite:///pvh_hit_uav.db"
+dataset_id: hit_uav
+modality: lwir_thermal
+license_tier: permissive_commercial
+low_light_enhance: false
+requires_agc_check: true
+
+classes:
+  - name: person
+    prompt: "Overhead LWIR thermal human silhouette; small footprint at 60-130 m altitude."
+    min_area: 12
+    max_area_frac: 0.25
+    aspect_range: [0.2, 5.0]
+  - name: car
+    prompt: "Overhead thermal passenger car signature."
+    min_area: 20
+    max_area_frac: 0.45
+    aspect_range: [0.2, 6.0]
+  - name: bicycle
+    prompt: "Overhead thermal bicycle silhouette."
+    min_area: 12
+    max_area_frac: 0.20
+    aspect_range: [0.15, 6.5]
+  - name: other_vehicle
+    prompt: "Truck, bus, van, or utility vehicle in LWIR thermal imagery."
+    min_area: 24
+    max_area_frac: 0.65
+    aspect_range: [0.15, 7.0]
+
+proposers:
+  - backend: vlm_boxes
+    params: {name: thermal_vlm, base_url_env: PVH_DETECTOR_URL, model_env: PVH_DETECTOR_MODEL, api_key_env: PVH_DETECTOR_API_KEY}
+verifier:
+  backend: openai_compat
+  params: {base_url_env: PVH_VERIFIER_URL, model_env: PVH_VERIFIER_MODEL, api_key_env: PVH_VERIFIER_API_KEY}
+embedder:
+  backend: color_hist
+
+routing:
+  accept_conf: 0.85
+  reject_conf: 0.90
+  track_vote_margin: 0.65
+
+geometry: {context_margin: 0.35, nms_iou: 0.45, link_iou: 0.25}
+cvat:
+  backend: sdk
+  params: {host: "${CVAT_HOST}", token: "${CVAT_TOKEN}"}
+
+guideline_seeds:
+  - {class_name: null, kind: global, text: "Thermal IR overhead scene: rely on shape, aspect, and contrast rather than RGB color. Flag thermal crossover clutter for human review."}
+mine_min_count: 3

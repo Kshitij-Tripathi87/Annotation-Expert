@@ -1,0 +1,39 @@
+# Anti-UAV / CST Anti-UAV Thermal Video Tracking (tiny targets + occlusion / exist=0)
+org: defense_anti_uav
+database_url: "sqlite:///pvh_anti_uav.db"
+dataset_id: anti_uav
+modality: lwir_thermal
+license_tier: research_verify
+low_light_enhance: false
+requires_agc_check: true
+
+classes:
+  - name: drone
+    prompt: "Tiny aerial UAV / drone thermal signature against sky or urban clutter."
+    min_area: 8
+    max_area_frac: 0.25
+    aspect_range: [0.2, 6.0]
+
+proposers:
+  - backend: sam3
+    params: {name: sam3_ir, device: cuda}
+verifier:
+  backend: openai_compat
+  params: {base_url_env: PVH_VERIFIER_URL, model_env: PVH_VERIFIER_MODEL, api_key_env: PVH_VERIFIER_API_KEY}
+embedder:
+  backend: color_hist
+
+routing:
+  accept_conf: 0.88
+  reject_conf: 0.92
+  track_vote_margin: 0.70
+
+geometry: {context_margin: 0.50, nms_iou: 0.40, link_iou: 0.15}
+cvat:
+  backend: sdk
+  params: {host: "${CVAT_HOST}", token: "${CVAT_TOKEN}"}
+
+guideline_seeds:
+  - {class_name: drone, kind: class, text: "Do not blindly apply low-light enhancement before tracking. Mark frames where the UAV leaves view or is fully occluded as unresolved (exist=0)."}
+mine_min_count: 3
+chunk_frames: 60

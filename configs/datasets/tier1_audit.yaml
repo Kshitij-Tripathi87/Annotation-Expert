@@ -1,0 +1,61 @@
+# Tier 1 Fast CI/CD & Multi-Sensor Browser Smoke Manifest (< 5 GB)
+schema_version: 1
+tier: tier1
+datasets:
+  - id: hit_uav
+    task_kind: 2d
+    modality: lwir_thermal
+    license_tier: permissive_commercial
+    max_frames: 40
+    writable_canary: true
+  - id: military_uav_yolo
+    task_kind: 2d
+    modality: rgb
+    license_tier: research_verify
+    max_frames: 40
+    writable_canary: false
+  - id: simuletic_swarm
+    task_kind: 2d
+    modality: rgb
+    license_tier: permissive_commercial
+    max_frames: 30
+    writable_canary: false
+  - id: simuletic_tank
+    task_kind: 2d
+    modality: rgb
+    license_tier: non_commercial_eval
+    max_frames: 25
+    writable_canary: false
+  - id: anti_uav
+    task_kind: video
+    modality: lwir_thermal
+    license_tier: research_verify
+    max_frames: 60
+    writable_canary: false
+  - id: tno_multiband
+    task_kind: 2d
+    modality: lwir_thermal
+    license_tier: research_verify
+    layout: 2d_related_images
+    max_frames: 20
+    writable_canary: false
+  - id: mstar10
+    task_kind: 2d
+    modality: sar_xband
+    license_tier: research_verify
+    max_frames: 20
+    writable_canary: false
+  - id: nuscenes_mini
+    task_kind: 3d
+    modality: lidar_pcd
+    license_tier: non_commercial_eval
+    layout: 3d_option2
+    max_frames: 10
+    writable_canary: false
+  - id: itu_acoustic_drone
+    task_kind: audio
+    modality: audio_wav
+    license_tier: permissive_commercial
+    layout: generic_tsv
+    max_frames: 20
+    writable_canary: false
