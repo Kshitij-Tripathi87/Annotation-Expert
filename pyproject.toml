@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vision-harness"
+version = "0.1.0"
+description = "Local-first, verifiable agent runtime for Vision Harness"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Vision Harness contributors"}]
+dependencies = []
+
+[project.scripts]
+vision-harness = "vision_harness.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["vision_harness*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
