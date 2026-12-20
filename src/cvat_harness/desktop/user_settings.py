@@ -95,6 +95,7 @@ class OverlaySettings:
 @dataclass
 class PrivacySettings:
     local_audio_only: bool = True
+    allow_cloud_voice: bool = False
     allow_remote_vlm: bool = False
     diagnostic_logs: bool = False
 

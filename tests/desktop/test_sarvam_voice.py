@@ -22,7 +22,7 @@ from cvat_harness.agent.sarvam_voice import (
     SarvamVoiceTts,
 )
 from cvat_harness.desktop.local_screen_agent import ForegroundWindowInfo, LocalScreenAgent
-from cvat_harness.desktop.user_settings import UserSettings, VoiceSettings
+from cvat_harness.desktop.user_settings import PrivacySettings, UserSettings, VoiceSettings
 
 
 def _sample_wav_bytes(rate: int = 22050, samples: int = 2205) -> bytes:
@@ -93,7 +93,10 @@ def test_local_screen_agent_uses_sarvam_chat_brain_when_selected():
     fake = _FakeSarvamClient()
     brain = SarvamConversationBrain(client_factory=lambda: fake)
     gh = GlowHud(corner="center", exclude_from_capture=False)
-    settings = UserSettings(voice=VoiceSettings(provider="sarvam", sarvam_chat_enabled=True, tts_enabled=False))
+    settings = UserSettings(
+        voice=VoiceSettings(provider="sarvam", sarvam_chat_enabled=True, tts_enabled=False),
+        privacy=PrivacySettings(allow_cloud_voice=True),
+    )
     agent = LocalScreenAgent(
         settings,
         gh,

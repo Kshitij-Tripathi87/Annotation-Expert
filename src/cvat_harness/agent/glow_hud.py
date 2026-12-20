@@ -62,6 +62,7 @@ class GlowHud(QWidget):
     speak_released = Signal()
     speak_clicked = Signal()
     confirm_clicked = Signal()
+    confirmation_expired = Signal()
     cancel_clicked = Signal()
     stop_clicked = Signal()
     expand_drawer_clicked = Signal()
@@ -93,6 +94,8 @@ class GlowHud(QWidget):
         self.step_index = 0
         self.step_count = 4
         self._started_at: float | None = None
+        self._confirm_expires_at: float | None = None
+        self._confirm_meta_prefix = ""
         self._title_text = "Project Vision"
         self._subtitle_text = "Hold Ctrl+Alt+K or tap Speak"
         self._meta_text = "Local · Zero credentials"
@@ -151,6 +154,7 @@ class GlowHud(QWidget):
 
         self._lbl_meta = QLabel(self._meta_text)
         self._lbl_meta.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_meta.setWordWrap(True)
         self._lbl_meta.setStyleSheet(
             "color:#7e8c9e; font-family:'Segoe UI', sans-serif; font-size:11px; background:transparent;"
         )
@@ -231,11 +235,27 @@ class GlowHud(QWidget):
             self._util_row.addWidget(b)
         self._root.addLayout(self._util_row)
 
+    def _format_confirm_meta(self, remaining: int | None) -> str:
+        top_parts = [p for p in (getattr(self, "_confirm_scope_label", ""), f"{remaining}s left" if remaining is not None else "") if p]
+        lines = [" · ".join(top_parts)] if top_parts else []
+        hash_line = getattr(self, "_confirm_hash_line", "")
+        if hash_line:
+            lines.append(hash_line)
+        return "\n".join(lines)
+
     def _tick(self) -> None:
         self.phase = (self.phase + 0.045) % 1.0
         if self.state == "running" and self._started_at is not None:
             elapsed = max(0, int(time.monotonic() - self._started_at))
             self._lbl_meta.setText(f"{elapsed}s · {self._source_label}")
+        elif self.state == "confirm" and self._confirm_expires_at is not None:
+            remaining = int(math.ceil(self._confirm_expires_at - time.monotonic()))
+            if remaining <= 0:
+                self._confirm_expires_at = None
+                self._anim_timer.stop()
+                self.confirmation_expired.emit()
+                return
+            self._lbl_meta.setText(self._format_confirm_meta(remaining))
         self.update()
 
     def set_wake_enabled(self, enabled: bool) -> None:
@@ -258,6 +278,10 @@ class GlowHud(QWidget):
         meta: str | None = None,
         quote: str | None = None,
         step_index: int | None = None,
+        scope: str | None = None,
+        digest: str | None = None,
+        revision: str | None = None,
+        expires_in_seconds: int | None = None,
     ) -> None:
         if state not in VALID_STATES:
             raise ValueError(f"Unsupported GlowHud state: {state!r}")
@@ -323,11 +347,26 @@ class GlowHud(QWidget):
                 self._lbl_badge.setText("CONFIRM ACTION")
                 self._lbl_badge.setStyleSheet("color:#7ee0a0; font-size:11px; font-weight:700; letter-spacing:1.4px; background:transparent;")
                 self._lbl_title.setText(f"“{self._quote_text or title or 'Run this action?'}”")
-                self._lbl_title.setStyleSheet("color:#f8fafc; font-size:16px; font-weight:600; background:transparent;")
-                self._lbl_sub.setText(subtitle or "Approve to proceed.")
-                self._lbl_meta.setText(meta or "Local supervised gate")
+                self._lbl_title.setStyleSheet("color:#f8fafc; font-size:15px; font-weight:600; background:transparent;")
+                self._confirm_scope_label = (scope or "").strip()
+                self._confirm_hash_line = " · ".join(
+                    p for p in (
+                        f"sha:{digest[:8]}" if digest else "",
+                        f"rev:{revision[:8]}" if revision else "",
+                    ) if p
+                )
+                self._confirm_meta_prefix = self._format_confirm_meta(None)
+                if expires_in_seconds is not None and expires_in_seconds > 0:
+                    capped = min(int(expires_in_seconds), 300)
+                    self._confirm_expires_at = time.monotonic() + capped
+                    self._lbl_meta.setText(self._format_confirm_meta(capped))
+                    self._anim_timer.start()
+                else:
+                    self._confirm_expires_at = None
+                    self._lbl_meta.setText(meta or self._confirm_meta_prefix or "Local supervised gate")
+                    self._anim_timer.stop()
+                self._lbl_sub.setText(subtitle or "Review scope · click Confirm or say Confirm.")
                 self.btn_speak.hide(); self.btn_stop.hide(); self.btn_cancel.show(); self.btn_confirm.show()
-                self._anim_timer.stop()
             elif state == "speaking":
                 self._started_at = None
                 self._lbl_badge.setText("SPEAKING")
@@ -347,6 +386,10 @@ class GlowHud(QWidget):
                 self.btn_cancel.hide(); self.btn_confirm.hide(); self.btn_stop.hide(); self.btn_speak.show()
                 self._anim_timer.stop()
             if state != "confirm":
+                self._confirm_expires_at = None
+                self._confirm_meta_prefix = ""
+                self._confirm_scope_label = ""
+                self._confirm_hash_line = ""
                 self._lbl_title.setStyleSheet("color:#f8fafc; font-size:18px; font-weight:700; background:transparent;")
 
         if self._user_moved and old_center is not None:

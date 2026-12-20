@@ -13,6 +13,7 @@ Safety invariants:
 from __future__ import annotations
 
 import datetime as dt
+import secrets
 from typing import Any, Callable
 
 from .contracts import (
@@ -21,8 +22,10 @@ from .contracts import (
     UndoReceipt,
     WriteReceipt,
     canonical_digest,
+    is_strict_affirmative_phrase,
 )
 from .db import (
+    ApprovalChallengeRecord,
     ApprovalRecord,
     AuditRecord,
     HostedRun,
@@ -31,6 +34,13 @@ from .db import (
     RunChunk,
     SaaSDatabase,
 )
+
+
+def _as_utc(value: dt.datetime) -> dt.datetime:
+    """Normalize SQLite naive datetimes and aware datetimes to UTC for safe comparisons."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=dt.timezone.utc)
+    return value.astimezone(dt.timezone.utc)
 
 
 def shape_content_digest(shape: dict[str, Any]) -> str:
@@ -155,6 +165,84 @@ class WritebackService:
         return shapes
 
 
+    def issue_approval_challenge(
+        self,
+        *,
+        organization_id: str,
+        project_id: str,
+        user_id: str,
+        run_id: str,
+        chunk_index: int,
+        ttl_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Issue a short-lived (<=300s) single-use confirmation challenge bound to live state."""
+        ttl = max(1, min(int(ttl_seconds), 300))
+        with self.db.Session() as session:
+            run = session.get(HostedRun, run_id)
+            if run is None or run.organization_id != organization_id or run.project_id != project_id:
+                raise WriteConflictError("Run not found in authorized tenant/project scope")
+            chunk = (
+                session.query(RunChunk)
+                .filter(RunChunk.run_id == run_id, RunChunk.chunk_index == chunk_index)
+                .one_or_none()
+            )
+            if chunk is None:
+                raise WriteConflictError("Chunk not found")
+            if chunk.status not in ("pending_review", "chunk_review"):
+                raise WriteConflictError(f"Chunk status {chunk.status!r} cannot be issued an approval challenge")
+            proposals = (
+                session.query(ProposalRecord)
+                .filter(ProposalRecord.chunk_id == chunk.id)
+                .order_by(ProposalRecord.frame, ProposalRecord.object_key)
+                .all()
+            )
+            shapes = self._chunk_payload_shapes(chunk, proposals)
+            payload_digest = canonical_digest(shapes)
+            task_id = int(run.task_id)
+            job_id = int(run.job_id)
+            frame_start = int(chunk.frame_start)
+            frame_end = int(chunk.frame_end)
+            chunk_id = chunk.id
+
+        adapter = self._adapter_for(organization_id, project_id)
+        live_revision = self.current_revision(task_id, frame_start, frame_end, adapter=adapter)
+        now = dt.datetime.now(dt.timezone.utc)
+        expires_at = now + dt.timedelta(seconds=ttl)
+        nonce = secrets.token_hex(16)
+        scope = {
+            "task_id": task_id,
+            "job_id": job_id,
+            "frame_start": frame_start,
+            "frame_end": frame_end,
+            "proposal_count": len(shapes),
+        }
+        with self.db.Session.begin() as session:
+            session.add(
+                ApprovalChallengeRecord(
+                    organization_id=organization_id,
+                    project_id=project_id,
+                    run_id=run_id,
+                    chunk_id=chunk_id,
+                    user_id=user_id,
+                    payload_digest=payload_digest,
+                    base_revision=live_revision,
+                    nonce=nonce,
+                    scope_json=scope,
+                    expires_at=expires_at,
+                    consumed=False,
+                )
+            )
+        return {
+            "run_id": run_id,
+            "chunk_index": chunk_index,
+            "nonce": nonce,
+            "payload_digest": payload_digest,
+            "base_revision": live_revision,
+            "scope": scope,
+            "ttl_seconds": ttl,
+            "expires_at": expires_at.isoformat(),
+        }
+
     def stage_and_write_chunk(
         self,
         *,
@@ -166,7 +254,34 @@ class WritebackService:
         approval: ChunkApprovalRequest,
         trace_id: str,
     ) -> tuple[WriteReceipt, ReadbackResult | None]:
-        """Validate approval, record exactly one intent, mutate through project CVAT and read back."""
+        """Validate dual-factor approval, record one intent, mutate CVAT, and read back."""
+        if approval.confirmation_method == "verbal_only" or not approval.on_screen_reviewed:
+            raise WriteConflictError(
+                "Verbal confirmation alone cannot authorize writes; active on-screen review is required"
+            )
+        if approval.confirmation_method == "dual_factor_verbal" and not is_strict_affirmative_phrase(
+            approval.verbal_phrase
+        ):
+            raise WriteConflictError(
+                "Dual-factor verbal confirmation requires an unambiguous affirmative phrase"
+            )
+        if approval.ttl_seconds > 300:
+            raise WriteConflictError("Approval TTL exceeds the 300-second maximum")
+        now_check = dt.datetime.now(dt.timezone.utc)
+        parsed_expiry: dt.datetime | None = None
+        if approval.expires_at is not None:
+            try:
+                parsed_expiry = dt.datetime.fromisoformat(approval.expires_at.replace("Z", "+00:00"))
+            except ValueError:
+                raise WriteConflictError("Approval expires_at must be a valid ISO-8601 UTC timestamp") from None
+            if parsed_expiry.tzinfo is None:
+                raise WriteConflictError("Approval expires_at must include a timezone offset")
+            parsed_expiry = _as_utc(parsed_expiry)
+            if parsed_expiry < now_check:
+                raise WriteConflictError("Approval confirmation expired before execution")
+            if (parsed_expiry - now_check).total_seconds() > 300.0:
+                raise WriteConflictError("Approval expiry exceeds the 300-second maximum window")
+
         # First snapshot validates tenant scope and the exact payload digest before network access.
         with self.db.Session() as session:
             run = session.get(HostedRun, run_id)
@@ -207,7 +322,7 @@ class WritebackService:
         # Re-open the transaction and revalidate all mutable run/chunk/payload state before
         # consuming the nonce and recording the one durable mutation intent.
         now = dt.datetime.now(dt.timezone.utc)
-        expires_at = now + dt.timedelta(seconds=approval.ttl_seconds)
+        expires_at = parsed_expiry if parsed_expiry is not None else (now + dt.timedelta(seconds=approval.ttl_seconds))
         with self.db.Session.begin() as session:
             run = session.get(HostedRun, run_id)
             if run is None or run.organization_id != organization_id or run.project_id != project_id:
@@ -229,6 +344,29 @@ class WritebackService:
             actual_payload_digest = canonical_digest(shapes)
             if actual_payload_digest != expected_payload_digest or approval.payload_digest != actual_payload_digest:
                 raise WriteConflictError("Approval payload changed before write intent")
+            challenge = (
+                session.query(ApprovalChallengeRecord)
+                .filter(
+                    ApprovalChallengeRecord.organization_id == organization_id,
+                    ApprovalChallengeRecord.nonce == approval.nonce,
+                )
+                .one_or_none()
+            )
+            if challenge is not None:
+                if challenge.consumed:
+                    raise WriteConflictError("Approval challenge nonce has already been consumed")
+                if _as_utc(challenge.expires_at) < now:
+                    raise WriteConflictError("Approval challenge expired before execution")
+                if challenge.user_id != user_id:
+                    raise WriteConflictError("Approval challenge belongs to a different user")
+                if challenge.chunk_id != chunk_id or challenge.run_id != run_id:
+                    raise WriteConflictError("Approval challenge does not match this run/chunk")
+                if challenge.payload_digest != actual_payload_digest:
+                    raise WriteConflictError("Approval challenge payload digest no longer matches")
+                if challenge.base_revision != live_revision:
+                    raise WriteConflictError("Approval challenge invalidated by CVAT revision change")
+                challenge.consumed = True
+                expires_at = _as_utc(challenge.expires_at)
             replayed = (
                 session.query(ApprovalRecord)
                 .filter(
@@ -259,6 +397,9 @@ class WritebackService:
                     payload_digest=actual_payload_digest,
                     base_revision=live_revision,
                     nonce=approval.nonce,
+                    confirmation_method=approval.confirmation_method,
+                    on_screen_reviewed=bool(approval.on_screen_reviewed),
+                    verbal_phrase=approval.verbal_phrase[:240] if approval.confirmation_method == "dual_factor_verbal" else "",
                     expires_at=expires_at,
                     consumed=True,
                 )

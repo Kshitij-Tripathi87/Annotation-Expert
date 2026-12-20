@@ -18,6 +18,7 @@ from .converters import (
 )
 from .manifests import build_jsonl_manifest, validate_cvat_backup_zip
 from .validators import (
+    ConversionReport,
     LicensePolicyError,
     ThermalInspection,
     assert_homogeneous_task_media,
@@ -25,9 +26,11 @@ from .validators import (
     inspect_and_normalize_thermal,
     validate_3d_archive_sidecars,
     validate_and_normalize_pcd,
+    validate_file_for_ingestion,
 )
 
 __all__ = [
+    "ConversionReport",
     "DATASET_CATALOG",
     "DatasetAnnotation",
     "DatasetFrame",
@@ -55,4 +58,5 @@ __all__ = [
     "validate_3d_archive_sidecars",
     "validate_and_normalize_pcd",
     "validate_cvat_backup_zip",
+    "validate_file_for_ingestion",
 ]

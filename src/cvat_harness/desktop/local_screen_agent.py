@@ -11,7 +11,9 @@ Runs entirely on the workstation where it is installed:
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import secrets
 import sys
 import threading
 import time
@@ -29,7 +31,25 @@ from ..agent.screen_proposer import propose_salient_regions
 from ..agent.tts import TtsEngine, build_local_tts
 from ..agent.wake_word import WakeWordListener
 from ..datasets.validators import inspect_and_normalize_thermal
+from ..server.contracts import is_strict_affirmative_phrase
 from .user_settings import UserSettings, save_user_settings
+
+
+@dataclass(frozen=True)
+class ConfirmationChallenge:
+    """Active on-screen Emerald Confirmation Ring binding scope, digest, revision, nonce, and expiry."""
+
+    nonce: str
+    command: str
+    scope_label: str
+    payload_digest: str
+    base_revision: str
+    expires_at_mono: float
+    ttl_seconds: int = 300
+
+    def is_expired(self, now_mono: float | None = None) -> bool:
+        now = time.monotonic() if now_mono is None else now_mono
+        return now >= self.expires_at_mono
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -212,13 +232,18 @@ class LocalScreenAgent(QObject):
         self._vlm_factory = vlm_factory or (lambda url, model: OpenAICompatVLM(url, model, timeout=25.0))
         self._persist_settings = persist_settings
         self._pending_action_command: str | None = None
+        self._pending_challenge: ConfirmationChallenge | None = None
+        self._last_confirmation_method: str | None = None
         self._last_screen_summary = ""
         self._ptt_active = False
 
         # Restore persisted position without snap-back.
         self.glow_hud.set_saved_position(settings.window.pos_x, settings.window.pos_y)
         self.glow_hud.corner = settings.window.corner
-        self.glow_hud._source_label = "SARVAM" if settings.voice.provider == "sarvam" else "LOCAL"
+        cloud_voice_ok = bool(getattr(settings.privacy, "allow_cloud_voice", False))
+        self.glow_hud._source_label = (
+            "SARVAM" if (settings.voice.provider == "sarvam" and cloud_voice_ok) else "LOCAL"
+        )
         self.glow_hud.set_wake_enabled(settings.voice.wake_word_enabled)
 
         # Wire thread-safe Qt signals.
@@ -234,7 +259,9 @@ class LocalScreenAgent(QObject):
         # Wire GlowHud controls.
         self.glow_hud.speak_pressed.connect(self.on_ptt_press)
         self.glow_hud.speak_released.connect(self.on_ptt_release)
-        self.glow_hud.confirm_clicked.connect(self.confirm_pending_action)
+        self.glow_hud.confirm_clicked.connect(lambda: self.confirm_pending_action(method="click"))
+        if hasattr(self.glow_hud, "confirmation_expired"):
+            self.glow_hud.confirmation_expired.connect(self._on_confirmation_expired)
         self.glow_hud.cancel_clicked.connect(self.cancel_active)
         self.glow_hud.stop_clicked.connect(self.cancel_active)
         self.glow_hud.wake_toggle_clicked.connect(self.toggle_wake_word)
@@ -377,7 +404,13 @@ class LocalScreenAgent(QObject):
             f"{hint}Window: {win_label}. Resolution: {w}x{h} pixels. "
             f"Modality: {modality}, {info.bit_depth}-bit, contrast span {contrast}."
         )
-        if self.chat_brain is not None and self.settings.voice.provider == "sarvam" and self.settings.voice.sarvam_chat_enabled:
+        cloud_voice_allowed = bool(getattr(self.settings.privacy, "allow_cloud_voice", False))
+        if (
+            self.chat_brain is not None
+            and self.settings.voice.provider == "sarvam"
+            and self.settings.voice.sarvam_chat_enabled
+            and cloud_voice_allowed
+        ):
             try:
                 spoken = self.chat_brain.reply(prompt, screen_context=base_context)
                 if spoken:
@@ -392,12 +425,57 @@ class LocalScreenAgent(QObject):
         self._last_screen_summary = reply
         return ("CVAT detected" if is_cvat else "Screen perceived"), reply
 
+    def _on_confirmation_expired(self) -> None:
+        self._pending_action_command = None
+        self._pending_challenge = None
+        self.glow_hud.set_state(
+            "error",
+            title="Confirmation expired",
+            subtitle="Review expired. Request the action again.",
+            meta="No action executed",
+        )
+
+    def _issue_local_challenge(self, command: str, *, ttl_seconds: int = 300) -> ConfirmationChallenge:
+        ttl = max(1, min(int(ttl_seconds), 300))
+        win = self.window_reader()
+        scope = (win.title or win.process_name or "active screen").strip()[:22]
+        digest = hashlib.sha256(f"{scope}|{command}".encode("utf-8")).hexdigest()
+        rev = hashlib.sha256(f"{scope}|{time.time_ns()}".encode("utf-8")).hexdigest()
+        return ConfirmationChallenge(
+            nonce=secrets.token_hex(8),
+            command=command,
+            scope_label=scope,
+            payload_digest=digest,
+            base_revision=rev,
+            expires_at_mono=time.monotonic() + ttl,
+            ttl_seconds=ttl,
+        )
+
     def handle_transcript(self, text: str) -> None:
         cleaned = (text or "").strip()
         if not cleaned:
             self.glow_hud.set_state("idle", subtitle="No speech detected. Try again.")
             if self.wake_listener is not None and self.settings.voice.wake_word_enabled:
                 self.wake_listener.resume()
+            return
+        # Dual-factor verbal confirmation check (C3):
+        # verbal confirmation NEVER authorizes anything without an active, unexpired on-screen ring.
+        if is_strict_affirmative_phrase(cleaned):
+            challenge = self._pending_challenge
+            if challenge is None or self.glow_hud.state != "confirm":
+                self.glow_hud.set_state(
+                    "error",
+                    title="Review required first",
+                    subtitle="Verbal confirmation alone cannot authorize actions.",
+                    meta="Nothing executed",
+                )
+                self._speak("Nothing is pending on-screen review. Verbal confirmation alone cannot run an action.")
+                return
+            if challenge.is_expired():
+                self._on_confirmation_expired()
+                self._speak("That confirmation expired. Please request the action again.")
+                return
+            self.confirm_pending_action(method="dual_factor_verbal", verbal_phrase=cleaned)
             return
         intent = classify_voice_intent(cleaned)
         if intent == "clear_overlay":
@@ -406,16 +484,21 @@ class LocalScreenAgent(QObject):
             self._on_result_ready("Overlay cleared", "Overlay cleared.")
             return
         if intent == "confirm_action":
+            challenge = self._issue_local_challenge(cleaned)
             self._pending_action_command = cleaned
+            self._pending_challenge = challenge
             self.glow_hud.summon()
             self.glow_hud.set_state(
                 "confirm",
                 quote=cleaned,
-                subtitle="Approve to run local screen analysis for this request.",
-                meta="Supervised confirmation gate",
+                subtitle="Review scope, then click Confirm or say Confirm.",
+                scope=challenge.scope_label,
+                digest=challenge.payload_digest,
+                revision=challenge.base_revision,
+                expires_in_seconds=challenge.ttl_seconds,
                 step_index=2,
             )
-            self._speak(f"Please confirm: {cleaned}")
+            self._speak(f"Please confirm on screen: {cleaned}")
             return
         self._run_screen_analysis_async(cleaned)
 
@@ -438,12 +521,32 @@ class LocalScreenAgent(QObject):
         )
         return f"{count} region{'s' if count != 1 else ''} overlaid", reply
 
-    def confirm_pending_action(self) -> None:
+    def confirm_pending_action(
+        self,
+        *,
+        method: str = "click",
+        verbal_phrase: str = "",
+    ) -> None:
+        challenge = self._pending_challenge
         cmd = self._pending_action_command
-        self._pending_action_command = None
-        if not cmd:
-            self.glow_hud.set_state("idle")
+        if challenge is None or not cmd or self.glow_hud.state != "confirm":
+            self._pending_action_command = None
+            self._pending_challenge = None
+            self.glow_hud.set_state("error", title="No active review", subtitle="On-screen review is required first.", meta="Nothing executed")
             return
+        if challenge.is_expired():
+            self._on_confirmation_expired()
+            return
+        if method == "verbal_only":
+            self._pending_action_command = None
+            self._pending_challenge = None
+            self.glow_hud.set_state("error", title="Review required", subtitle="Verbal-only confirmation is blocked.", meta="Nothing executed")
+            return
+        if method == "dual_factor_verbal" and not is_strict_affirmative_phrase(verbal_phrase):
+            return
+        self._pending_action_command = None
+        self._pending_challenge = None
+        self._last_confirmation_method = method
         low = cmd.lower()
         if any(tok in low for tok in ("segment", "mask", "box", "region", "target")):
             self.glow_hud.summon()
@@ -503,6 +606,7 @@ class LocalScreenAgent(QObject):
 
     def cancel_active(self) -> None:
         self._pending_action_command = None
+        self._pending_challenge = None
         self._ptt_active = False
         self.tts.stop()
         if self.voice is not None and hasattr(self.voice, "cancel"):

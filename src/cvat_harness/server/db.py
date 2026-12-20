@@ -226,6 +226,26 @@ class ProposalRecord(SaaSBase):
     reasons_json: Mapped[Any] = mapped_column(JSON, default=list)
 
 
+class ApprovalChallengeRecord(SaaSBase):
+    """Server-issued single-use confirmation challenge displayed on the Emerald Ring."""
+
+    __tablename__ = "pvh_approval_challenge"
+    __table_args__ = (UniqueConstraint("organization_id", "nonce", name="uq_challenge_org_nonce"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_id)
+    organization_id: Mapped[str] = mapped_column(String(64), index=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    run_id: Mapped[str] = mapped_column(String(64), index=True)
+    chunk_id: Mapped[str] = mapped_column(String(64), index=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    payload_digest: Mapped[str] = mapped_column(String(64))
+    base_revision: Mapped[str] = mapped_column(String(128))
+    nonce: Mapped[str] = mapped_column(String(128))
+    scope_json: Mapped[Any] = mapped_column(JSON, default=dict)
+    expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+    consumed: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class ApprovalRecord(SaaSBase):
     __tablename__ = "pvh_approval"
     __table_args__ = (UniqueConstraint("organization_id", "nonce", name="uq_approval_org_nonce"),)
@@ -238,6 +258,9 @@ class ApprovalRecord(SaaSBase):
     payload_digest: Mapped[str] = mapped_column(String(64))
     base_revision: Mapped[str] = mapped_column(String(128))
     nonce: Mapped[str] = mapped_column(String(128))
+    confirmation_method: Mapped[str] = mapped_column(String(32), default="click")
+    on_screen_reviewed: Mapped[bool] = mapped_column(Boolean, default=True)
+    verbal_phrase: Mapped[str] = mapped_column(Text, default="")
     expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
     consumed: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_now)
@@ -292,12 +315,34 @@ class GuidelineRecord(SaaSBase):
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_id)
     organization_id: Mapped[str] = mapped_column(String(64), index=True)
     project_id: Mapped[str] = mapped_column(String(64), index=True)
+    lineage_id: Mapped[str] = mapped_column(String(64), default=_id, index=True)
     class_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     text: Mapped[str] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(32), default="draft")
+    previous_version_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    diff_summary: Mapped[str] = mapped_column(Text, default="")
     approved_by: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    promoted_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     evidence_json: Mapped[Any] = mapped_column(JSON, default=dict)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class QuarantineRecord(SaaSBase):
+    """Persistent ledger for malformed, unsupported, or loss-converted ingested files."""
+
+    __tablename__ = "pvh_quarantine"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_id)
+    organization_id: Mapped[str] = mapped_column(String(64), index=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    source_name: Mapped[str] = mapped_column(String(256))
+    file_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    media_kind: Mapped[str] = mapped_column(String(32), default="unknown")
+    status: Mapped[str] = mapped_column(String(32), default="quarantined")
+    reason_code: Mapped[str] = mapped_column(String(64))
+    detail: Mapped[str] = mapped_column(Text, default="")
+    conversion_losses_json: Mapped[Any] = mapped_column(JSON, default=list)
+    quarantined_by: Mapped[str] = mapped_column(String(64), default="system")
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
@@ -322,11 +367,13 @@ RLS_TABLES: tuple[str, ...] = (
     "pvh_run",
     "pvh_run_chunk",
     "pvh_proposal",
+    "pvh_approval_challenge",
     "pvh_approval",
     "pvh_mutation",
     "pvh_event",
     "pvh_exemplar",
     "pvh_guideline",
+    "pvh_quarantine",
     "pvh_audit",
 )
 

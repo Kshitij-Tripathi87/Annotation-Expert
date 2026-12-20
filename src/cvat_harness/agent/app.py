@@ -70,6 +70,8 @@ def main(argv=None):
                     help="optional local Faster-Whisper model directory for offline transcription")
     ap.add_argument("--voice-provider", choices=["local", "sarvam"], default=None,
                     help="override voice provider ('local' offline Whisper/SAPI5 or 'sarvam' Saaras v4/Bulbul v4-flash/105B)")
+    ap.add_argument("--allow-cloud-voice", action="store_true",
+                    help="explicitly allow cloud voice (e.g. Sarvam) for this session; blocked by default")
     ap.add_argument("--demo-frames", type=int, default=None,
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
@@ -245,6 +247,14 @@ def main(argv=None):
         user_cfg = load_user_settings()
         if a.voice_provider:
             user_cfg.voice.provider = a.voice_provider
+        if a.allow_cloud_voice:
+            user_cfg.privacy.allow_cloud_voice = True
+        if user_cfg.voice.provider == "sarvam" and not user_cfg.privacy.allow_cloud_voice:
+            print(
+                "Cloud voice blocked by privacy.allow_cloud_voice=false; falling back to local offline voice.",
+                file=sys.stderr,
+            )
+            user_cfg.voice.provider = "local"
         app = QApplication.instance() or QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
         overlay = Overlay()

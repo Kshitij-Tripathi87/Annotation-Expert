@@ -8,9 +8,25 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+import re
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_AFFIRMATIVE_CONFIRM_RE = re.compile(
+    r"^\s*(?:yes[\s,]+)?(?:please\s+)?(?:looks?\s+good[\s,.]+)?(?:confirm|approve)(?:\s+(?:it|this|write|batch|chunk|action|now))?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_strict_affirmative_phrase(text: str) -> bool:
+    """Accept only unambiguous short confirmation phrases; never match negations or hedging."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 80:
+        return False
+    if re.search(r"\b(?:no|not|don't|dont|never|wait|cancel|stop|maybe|later|hold)\b", cleaned, re.IGNORECASE):
+        return False
+    return bool(_AFFIRMATIVE_CONFIRM_RE.match(cleaned))
 
 
 def canonical_digest(payload: Any) -> str:
@@ -245,6 +261,7 @@ class RunCreateRequest(StrictModel):
     classes: list[str] = Field(default_factory=list)
     chunk_frames: int = Field(default=300, ge=1, le=1000)
     execution_mode: ExecutionMode = ExecutionMode.MODE_B_LLM_ASSISTED
+    commercial_target: bool = False
     idempotency_key: str = Field(min_length=8, max_length=128)
     context_source: ContextSource = ContextSource.USER_SELECTED
 
@@ -268,7 +285,11 @@ class ChunkApprovalRequest(StrictModel):
     payload_digest: str = Field(min_length=16, max_length=128)
     base_revision: str = Field(min_length=8, max_length=128)
     nonce: str = Field(min_length=8, max_length=128)
-    ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    ttl_seconds: int = Field(default=300, ge=1, le=300)
+    confirmation_method: Literal["click", "verbal_only", "dual_factor_verbal"] = "click"
+    on_screen_reviewed: bool = True
+    expires_at: Optional[str] = None
+    verbal_phrase: str = Field(default="", max_length=240)
 
 
 class ChunkRejectRequest(StrictModel):

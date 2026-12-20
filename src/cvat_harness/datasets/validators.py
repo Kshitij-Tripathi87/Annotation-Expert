@@ -9,8 +9,11 @@ Guards against the sharpest documented CVAT multi-sensor failure modes:
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import struct
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,19 +24,171 @@ from .catalog import LicenseTier, TaskKind
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 _POINTCLOUD_EXTS = {".pcd", ".bin"}
+_AUDIO_EXTS = {".wav", ".flac", ".ogg"}
 
 
 class LicensePolicyError(PermissionError):
-    """Raised when a non-commercial dataset is routed to a commercial export or training target."""
+    """Raised when a non-commercial or unknown-license dataset is routed to a commercial target."""
 
 
-def assert_license_allowed(license_tier: LicenseTier | str, *, commercial_target: bool) -> None:
-    """Enforce commercial vs non-commercial segregation across ingestion and export."""
-    tier = LicenseTier(license_tier)
+def assert_license_allowed(license_tier: LicenseTier | str | None, *, commercial_target: bool) -> None:
+    """Enforce commercial vs non-commercial/unknown segregation across ingestion and export."""
+    raw = license_tier.value if isinstance(license_tier, LicenseTier) else str(license_tier or "").strip().lower()
+    if not raw or raw == "unknown":
+        if commercial_target:
+            raise LicensePolicyError(
+                "Dataset license tier 'unknown' cannot be exported or promoted to a commercial target"
+            )
+        return
+    try:
+        tier = LicenseTier(raw)
+    except ValueError:
+        if commercial_target:
+            raise LicensePolicyError(
+                f"Unrecognized dataset license tier {raw!r} cannot be exported or promoted to a commercial target"
+            ) from None
+        return
     if commercial_target and tier != LicenseTier.PERMISSIVE_COMMERCIAL:
         raise LicensePolicyError(
             f"Dataset license tier {tier.value!r} cannot be exported or promoted to a commercial target"
         )
+
+
+@dataclass(frozen=True)
+class ConversionReport:
+    """Loss-aware validation and conversion outcome for a single ingested file."""
+
+    source_name: str
+    file_sha256: str
+    media_kind: str
+    status: str  # "ok" | "converted_with_loss" | "quarantined"
+    reason_code: str
+    detail: str
+    conversion_losses: tuple[str, ...] = ()
+
+
+def validate_file_for_ingestion(
+    filename: str,
+    raw: bytes,
+    *,
+    expected_kind: TaskKind | None = None,
+) -> tuple[bytes | None, ConversionReport]:
+    """Validate one raw uploaded file, perform loss-aware conversion where supported, or quarantine."""
+    digest = hashlib.sha256(raw).hexdigest()
+    name = Path(filename or "unnamed").name
+    ext = Path(name).suffix.lower()
+    if not raw:
+        return None, ConversionReport(
+            source_name=name,
+            file_sha256=digest,
+            media_kind="unknown",
+            status="quarantined",
+            reason_code="empty_file",
+            detail="Uploaded file is empty (0 bytes).",
+        )
+    if ext == ".pcd":
+        if expected_kind is not None and expected_kind != TaskKind.LIDAR_3D:
+            return None, ConversionReport(
+                source_name=name,
+                file_sha256=digest,
+                media_kind="3d",
+                status="quarantined",
+                reason_code="media_kind_mismatch",
+                detail=f"Expected {expected_kind.value} media, received 3D .pcd file.",
+            )
+        try:
+            normalized, meta = validate_and_normalize_pcd(raw)
+        except Exception as exc:
+            return None, ConversionReport(
+                source_name=name,
+                file_sha256=digest,
+                media_kind="3d",
+                status="quarantined",
+                reason_code="malformed_pcd",
+                detail=f"PCD validation failed: {exc}",
+            )
+        losses = tuple(str(x) for x in meta.get("issues_fixed", []))
+        return normalized, ConversionReport(
+            source_name=name,
+            file_sha256=digest,
+            media_kind="3d",
+            status="converted_with_loss" if losses else "ok",
+            reason_code="normalized_pcd" if losses else "valid_pcd",
+            detail=f"{meta['output_points']}/{meta['input_points']} points retained.",
+            conversion_losses=losses,
+        )
+    if ext in _IMAGE_EXTS:
+        if expected_kind is not None and expected_kind not in {TaskKind.IMAGE_2D, TaskKind.VIDEO}:
+            return None, ConversionReport(
+                source_name=name,
+                file_sha256=digest,
+                media_kind="2d",
+                status="quarantined",
+                reason_code="media_kind_mismatch",
+                detail=f"Expected {expected_kind.value} media, received 2D image {ext}.",
+            )
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw)) as img:
+                img.verify()
+        except Exception as exc:
+            return None, ConversionReport(
+                source_name=name,
+                file_sha256=digest,
+                media_kind="2d",
+                status="quarantined",
+                reason_code="malformed_image",
+                detail=f"Image header/data validation failed: {exc}",
+            )
+        return raw, ConversionReport(
+            source_name=name,
+            file_sha256=digest,
+            media_kind="2d",
+            status="ok",
+            reason_code="valid_image",
+            detail=f"Validated {ext} image.",
+        )
+    if ext in _AUDIO_EXTS:
+        if expected_kind is not None and expected_kind != TaskKind.AUDIO_1D:
+            return None, ConversionReport(
+                source_name=name,
+                file_sha256=digest,
+                media_kind="audio",
+                status="quarantined",
+                reason_code="media_kind_mismatch",
+                detail=f"Expected {expected_kind.value} media, received audio {ext}.",
+            )
+        if ext == ".wav":
+            try:
+                with wave.open(io.BytesIO(raw), "rb") as wav:
+                    if wav.getnframes() <= 0 or wav.getframerate() <= 0:
+                        raise ValueError("empty audio stream")
+            except Exception as exc:
+                return None, ConversionReport(
+                    source_name=name,
+                    file_sha256=digest,
+                    media_kind="audio",
+                    status="quarantined",
+                    reason_code="malformed_audio",
+                    detail=f"WAV validation failed: {exc}",
+                )
+        return raw, ConversionReport(
+            source_name=name,
+            file_sha256=digest,
+            media_kind="audio",
+            status="ok",
+            reason_code="valid_audio",
+            detail=f"Validated {ext} audio file.",
+        )
+    return None, ConversionReport(
+        source_name=name,
+        file_sha256=digest,
+        media_kind="unknown",
+        status="quarantined",
+        reason_code="unsupported_format",
+        detail=f"Unsupported file extension {ext or '<none>'!r}; file quarantined for manual inspection.",
+    )
 
 
 def assert_homogeneous_task_media(paths: list[Path | str], expected_kind: TaskKind | None = None) -> TaskKind:

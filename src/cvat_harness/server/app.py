@@ -3,6 +3,9 @@
 All protected routes require bearer authentication and enforce strict organization/project scope.
 """
 
+import base64
+import datetime as dt
+import difflib
 import os
 import time
 import uuid
@@ -12,9 +15,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
-from ..datasets.validators import inspect_and_normalize_thermal
+from ..datasets.catalog import TaskKind
+from ..datasets.validators import (
+    LicensePolicyError,
+    assert_license_allowed,
+    inspect_and_normalize_thermal,
+    validate_file_for_ingestion,
+)
 from .auth import AuthError, Principal
 from .contracts import (
     ChunkApprovalRequest,
@@ -27,12 +36,12 @@ from .contracts import (
     TERMINAL_STATES,
     TranscriptConfirmRequest,
 )
-from .db import CvatJobRecord, GuidelineRecord, Project
+from .db import AuditRecord, CvatJobRecord, GuidelineRecord, Organization, Project, QuarantineRecord
 from .run_service import HostedService
 from .tenancy import TenantAccessError, enforce_project_scope, enforce_role
 from .tool_dispatcher import ToolExecutionContext
 from .writeback import WriteConflictError
-from .voice import VoiceGateway, VoiceGatewayError
+from .voice import VoiceGateway, VoiceGatewayError, is_cloud_voice_allowed
 
 
 class AgentRunRequest(BaseModel):
@@ -42,9 +51,36 @@ class AgentRunRequest(BaseModel):
     job_id: Optional[int] = Field(default=None, gt=0)
     frame: Optional[int] = Field(default=None, ge=0)
 
+
 class VoiceSpeakRequest(BaseModel):
     text: str = Field(min_length=1, max_length=600)
     language_code: str = Field(min_length=2, max_length=12)
+
+
+class ChallengeRequest(BaseModel):
+    ttl_seconds: int = Field(default=300, ge=1, le=300)
+
+
+class IngestCheckRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    filename: str = Field(min_length=1, max_length=256)
+    content_base64: str = Field(default="", max_length=10_000_000)
+    expected_kind: Optional[str] = Field(default=None, max_length=16)
+
+
+class ExportPolicyCheckRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    job_db_id: Optional[str] = Field(default=None, max_length=64)
+    license_tier: Optional[str] = Field(default=None, max_length=64)
+    commercial_target: bool = True
+
+
+class GuidelineDraftRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    class_name: Optional[str] = Field(default=None, max_length=200)
+    text: str = Field(min_length=1, max_length=4000)
+    lineage_id: Optional[str] = Field(default=None, max_length=64)
+    evidence: dict = Field(default_factory=dict)
 
 
 def create_hosted_app(service: HostedService) -> FastAPI:
@@ -61,13 +97,38 @@ def create_hosted_app(service: HostedService) -> FastAPI:
     CurrentUser = Annotated[Principal, Depends(require_principal)]
 
     def _map_errors(exc: Exception) -> HTTPException:
-        if isinstance(exc, TenantAccessError):
+        if isinstance(exc, (TenantAccessError, LicensePolicyError)):
             return HTTPException(status_code=403, detail=str(exc))
         if isinstance(exc, LookupError):
             return HTTPException(status_code=404, detail=str(exc))
         if isinstance(exc, WriteConflictError):
             return HTTPException(status_code=409, detail=str(exc))
         return HTTPException(status_code=400, detail=str(exc))
+
+    def _org_deployment_policy(organization_id: str) -> dict:
+        with service.db.Session() as s:
+            org = s.get(Organization, organization_id)
+            return dict(org.deployment_policy or {}) if org is not None else {}
+
+    def _require_cloud_voice_allowed(principal: Principal, action: str) -> None:
+        policy = _org_deployment_policy(principal.organization_id)
+        if not is_cloud_voice_allowed(policy):
+            with service.db.Session.begin() as s:
+                s.add(
+                    AuditRecord(
+                        organization_id=principal.organization_id,
+                        actor=principal.user_id,
+                        action="cloud_voice_blocked",
+                        target=action,
+                        result="blocked_by_deployment_policy",
+                        trace_id=uuid.uuid4().hex,
+                        detail_json={"deployment_policy": policy},
+                    )
+                )
+            raise HTTPException(
+                status_code=403,
+                detail="Cloud voice is blocked by organization deployment_policy.allow_cloud_voice=false",
+            )
 
     @api.get("/health")
     def health():
@@ -287,6 +348,18 @@ def create_hosted_app(service: HostedService) -> FastAPI:
             enforce_role(principal, Role.ANNOTATOR)
         except TenantAccessError as exc:
             raise _map_errors(exc) from None
+        policy = _org_deployment_policy(principal.organization_id)
+        if not is_cloud_voice_allowed(policy):
+            return {
+                "available": False,
+                "cloud_voice_blocked": True,
+                "reason": "Blocked by organization deployment_policy.allow_cloud_voice=false",
+                "provider": None,
+                "model_id": None,
+                "model_version": None,
+                "speech_output_available": False,
+                "speech_output_languages": [],
+            }
         artifact = service.model_registry.resolve_role(ModelRole.SPEECH_ASR, principal.organization_id)
         tts_artifact = service.model_registry.resolve_role(ModelRole.SPEECH_TTS, principal.organization_id)
         configured_languages = []
@@ -320,6 +393,7 @@ def create_hosted_app(service: HostedService) -> FastAPI:
             enforce_role(principal, Role.ANNOTATOR)
         except TenantAccessError as exc:
             raise _map_errors(exc) from None
+        _require_cloud_voice_allowed(principal, "voice_transcribe")
         declared = request.headers.get("content-length")
         if declared:
             try:
@@ -369,6 +443,10 @@ def create_hosted_app(service: HostedService) -> FastAPI:
         """Return a short synthesized WAV response; audio bytes are not persisted."""
         try:
             enforce_role(principal, Role.ANNOTATOR)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        _require_cloud_voice_allowed(principal, "voice_speak")
+        try:
             audio, model_id, model_version, latency_ms = await run_in_threadpool(
                 voice_gateway.synthesize,
                 principal.organization_id,
@@ -407,7 +485,7 @@ def create_hosted_app(service: HostedService) -> FastAPI:
     def create_run(req: RunCreateRequest, principal: CurrentUser, auto_confirm: bool = Query(default=True)):
         try:
             return service.orchestrator.create_and_enqueue_run(principal, req, auto_confirm=auto_confirm)
-        except (TenantAccessError, LookupError, WriteConflictError, ValueError) as exc:
+        except (TenantAccessError, LicensePolicyError, LookupError, WriteConflictError, ValueError) as exc:
             raise _map_errors(exc) from None
 
     @api.get("/v1/runs/{run_id}")
@@ -468,6 +546,20 @@ def create_hosted_app(service: HostedService) -> FastAPI:
         except (TenantAccessError, LookupError, ValueError) as exc:
             raise _map_errors(exc) from None
 
+    @api.post("/v1/runs/{run_id}/chunks/{chunk_index}/challenge")
+    def issue_chunk_challenge(
+        run_id: str,
+        chunk_index: int,
+        req: ChallengeRequest,
+        principal: CurrentUser,
+    ):
+        try:
+            return service.orchestrator.issue_approval_challenge(
+                principal, run_id, chunk_index, ttl_seconds=req.ttl_seconds
+            )
+        except (TenantAccessError, LookupError, WriteConflictError, ValueError) as exc:
+            raise _map_errors(exc) from None
+
     @api.post("/v1/runs/{run_id}/chunks/{chunk_index}/approve")
     def approve_chunk(run_id: str, chunk_index: int, req: ChunkApprovalRequest, principal: CurrentUser):
         try:
@@ -496,8 +588,293 @@ def create_hosted_app(service: HostedService) -> FastAPI:
         except (TenantAccessError, LookupError, WriteConflictError) as exc:
             raise _map_errors(exc) from None
 
+    @api.post("/v1/datasets/ingest-check")
+    def ingest_check(req: IngestCheckRequest, principal: CurrentUser):
+        """Validate one file, perform loss-aware conversion where supported, and quarantine invalid files."""
+        try:
+            enforce_project_scope(principal, principal.organization_id, req.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        try:
+            raw = base64.b64decode(req.content_base64, validate=True) if req.content_base64 else b""
+        except Exception:
+            raise HTTPException(status_code=400, detail="content_base64 is not valid base64") from None
+        expected = None
+        if req.expected_kind:
+            try:
+                expected = TaskKind(req.expected_kind)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Unsupported expected_kind: {req.expected_kind!r}") from None
+        _converted, report = validate_file_for_ingestion(req.filename, raw, expected_kind=expected)
+        quarantine_id: str | None = None
+        if report.status in {"quarantined", "converted_with_loss"}:
+            with service.db.Session.begin() as s:
+                rec = QuarantineRecord(
+                    organization_id=principal.organization_id,
+                    project_id=req.project_id,
+                    source_name=report.source_name,
+                    file_sha256=report.file_sha256,
+                    media_kind=report.media_kind,
+                    status=report.status,
+                    reason_code=report.reason_code,
+                    detail=report.detail,
+                    conversion_losses_json=list(report.conversion_losses),
+                    quarantined_by=principal.user_id,
+                )
+                s.add(rec)
+                s.flush()
+                quarantine_id = rec.id
+                s.add(
+                    AuditRecord(
+                        organization_id=principal.organization_id,
+                        actor=principal.user_id,
+                        action="dataset_ingest_recorded",
+                        target=f"project:{req.project_id}/file:{report.source_name}",
+                        result=report.status,
+                        trace_id=uuid.uuid4().hex,
+                        detail_json={
+                            "quarantine_id": quarantine_id,
+                            "reason_code": report.reason_code,
+                            "conversion_losses": list(report.conversion_losses),
+                            "file_sha256": report.file_sha256,
+                        },
+                    )
+                )
+        return {
+            "source_name": report.source_name,
+            "file_sha256": report.file_sha256,
+            "media_kind": report.media_kind,
+            "status": report.status,
+            "reason_code": report.reason_code,
+            "detail": report.detail,
+            "conversion_losses": list(report.conversion_losses),
+            "quarantine_id": quarantine_id,
+        }
+
+    @api.get("/v1/quarantine")
+    def list_quarantine(
+        principal: CurrentUser,
+        project_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        try:
+            enforce_role(principal, Role.REVIEWER)
+            if project_id is not None:
+                enforce_project_scope(principal, principal.organization_id, project_id)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        with service.db.Session() as s:
+            q = select(QuarantineRecord).where(QuarantineRecord.organization_id == principal.organization_id)
+            if project_id is not None:
+                q = q.where(QuarantineRecord.project_id == project_id)
+            rows = list(s.scalars(q.order_by(QuarantineRecord.created_at.desc()).limit(limit)).all())
+        return [
+            {
+                "id": r.id,
+                "project_id": r.project_id,
+                "source_name": r.source_name,
+                "file_sha256": r.file_sha256,
+                "media_kind": r.media_kind,
+                "status": r.status,
+                "reason_code": r.reason_code,
+                "detail": r.detail,
+                "conversion_losses": list(r.conversion_losses_json or []),
+                "quarantined_by": r.quarantined_by,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+            if principal.role == Role.ADMIN or r.project_id in principal.project_ids
+        ]
+
+    @api.post("/v1/datasets/export-policy-check")
+    def export_policy_check(req: ExportPolicyCheckRequest, principal: CurrentUser):
+        """Enforce hard license separation blocking non-commercial or unknown tiers from commercial targets."""
+        try:
+            enforce_project_scope(principal, principal.organization_id, req.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        tier = req.license_tier or "unknown"
+        if req.job_db_id is not None:
+            with service.db.Session() as s:
+                job = s.get(CvatJobRecord, req.job_db_id)
+                if job is None or job.organization_id != principal.organization_id or job.project_id != req.project_id:
+                    raise HTTPException(status_code=404, detail="Job not found in project scope")
+                tier = job.license_tier
+        try:
+            assert_license_allowed(tier, commercial_target=req.commercial_target)
+        except LicensePolicyError as exc:
+            with service.db.Session.begin() as s:
+                s.add(
+                    AuditRecord(
+                        organization_id=principal.organization_id,
+                        actor=principal.user_id,
+                        action="license_policy_blocked",
+                        target=f"project:{req.project_id}/job:{req.job_db_id or 'explicit'}",
+                        result="blocked",
+                        trace_id=uuid.uuid4().hex,
+                        detail_json={"license_tier": tier, "commercial_target": req.commercial_target},
+                    )
+                )
+            raise _map_errors(exc) from None
+        return {"allowed": True, "license_tier": tier, "commercial_target": req.commercial_target}
+
+    def _serialize_guideline(g: GuidelineRecord) -> dict:
+        return {
+            "id": g.id,
+            "lineage_id": g.lineage_id,
+            "class_name": g.class_name,
+            "text": g.text,
+            "version": g.version,
+            "status": g.status,
+            "previous_version_id": g.previous_version_id,
+            "diff_summary": g.diff_summary,
+            "approved_by": g.approved_by,
+            "promoted_at": g.promoted_at.isoformat() if g.promoted_at else None,
+        }
+
+    @api.post("/v1/guidelines", status_code=201)
+    def create_guideline_draft(req: GuidelineDraftRequest, principal: CurrentUser):
+        try:
+            enforce_project_scope(principal, principal.organization_id, req.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        with service.db.Session.begin() as s:
+            project = s.get(Project, req.project_id)
+            if project is None or project.organization_id != principal.organization_id:
+                raise HTTPException(status_code=404, detail="Project not found")
+            lineage = (req.lineage_id or "").strip() or uuid.uuid4().hex
+            max_ver = s.scalar(
+                select(func.max(GuidelineRecord.version)).where(
+                    GuidelineRecord.organization_id == principal.organization_id,
+                    GuidelineRecord.project_id == project.id,
+                    GuidelineRecord.lineage_id == lineage,
+                )
+            )
+            rec = GuidelineRecord(
+                organization_id=principal.organization_id,
+                project_id=project.id,
+                lineage_id=lineage,
+                class_name=req.class_name,
+                text=req.text.strip(),
+                version=int(max_ver or 0) + 1,
+                status="draft",
+                evidence_json=dict(req.evidence or {}),
+            )
+            s.add(rec)
+            s.flush()
+            s.add(
+                AuditRecord(
+                    organization_id=principal.organization_id,
+                    actor=principal.user_id,
+                    action="guideline_draft_created",
+                    target=f"guideline:{rec.id}",
+                    result="draft",
+                    trace_id=uuid.uuid4().hex,
+                    detail_json={"lineage_id": lineage, "version": rec.version, "project_id": project.id},
+                )
+            )
+            return _serialize_guideline(rec)
+
+    @api.post("/v1/guidelines/{guideline_id}/promote")
+    def promote_guideline(guideline_id: str, principal: CurrentUser):
+        """ADMIN-only promotion from draft/approved -> active with rollback pointer & audit diff."""
+        try:
+            enforce_role(principal, Role.ADMIN)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        now = dt.datetime.now(dt.timezone.utc)
+        with service.db.Session.begin() as s:
+            rec = s.get(GuidelineRecord, guideline_id)
+            if rec is None or rec.organization_id != principal.organization_id:
+                raise HTTPException(status_code=404, detail="Guideline not found")
+            if rec.status not in {"draft", "approved"}:
+                raise HTTPException(status_code=409, detail=f"Guideline in status {rec.status!r} cannot be promoted")
+            prev = s.scalar(
+                select(GuidelineRecord).where(
+                    GuidelineRecord.organization_id == principal.organization_id,
+                    GuidelineRecord.project_id == rec.project_id,
+                    GuidelineRecord.lineage_id == rec.lineage_id,
+                    GuidelineRecord.status == "active",
+                )
+            )
+            diff_summary = "initial_version"
+            if prev is not None and prev.id != rec.id:
+                diff_lines = list(
+                    difflib.unified_diff(
+                        prev.text.splitlines(),
+                        rec.text.splitlines(),
+                        fromfile=f"v{prev.version}",
+                        tofile=f"v{rec.version}",
+                        lineterm="",
+                    )
+                )
+                diff_summary = "\n".join(diff_lines)[:1000] if diff_lines else "no_text_change"
+                prev.status = "superseded"
+                rec.previous_version_id = prev.id
+            rec.status = "active"
+            rec.approved_by = principal.user_id
+            rec.promoted_at = now
+            rec.diff_summary = diff_summary
+            s.add(
+                AuditRecord(
+                    organization_id=principal.organization_id,
+                    actor=principal.user_id,
+                    action="guideline_promoted",
+                    target=f"guideline:{rec.id}",
+                    result="active",
+                    trace_id=uuid.uuid4().hex,
+                    detail_json={
+                        "lineage_id": rec.lineage_id,
+                        "version": rec.version,
+                        "previous_version_id": rec.previous_version_id,
+                        "diff_summary": diff_summary,
+                    },
+                )
+            )
+            return _serialize_guideline(rec)
+
+    @api.post("/v1/guidelines/{guideline_id}/rollback")
+    def rollback_guideline(guideline_id: str, principal: CurrentUser):
+        """ADMIN-only rollback restoring the previous active version in this lineage."""
+        try:
+            enforce_role(principal, Role.ADMIN)
+        except TenantAccessError as exc:
+            raise _map_errors(exc) from None
+        with service.db.Session.begin() as s:
+            rec = s.get(GuidelineRecord, guideline_id)
+            if rec is None or rec.organization_id != principal.organization_id:
+                raise HTTPException(status_code=404, detail="Guideline not found")
+            if rec.status != "active":
+                raise HTTPException(status_code=409, detail="Only an active guideline can be rolled back")
+            if not rec.previous_version_id:
+                raise HTTPException(status_code=409, detail="No previous version exists for rollback")
+            prev = s.get(GuidelineRecord, rec.previous_version_id)
+            if prev is None or prev.organization_id != principal.organization_id:
+                raise HTTPException(status_code=409, detail="Previous version record is missing")
+            rec.status = "rolled_back"
+            prev.status = "active"
+            s.add(
+                AuditRecord(
+                    organization_id=principal.organization_id,
+                    actor=principal.user_id,
+                    action="guideline_rolled_back",
+                    target=f"guideline:{rec.id}",
+                    result="rolled_back",
+                    trace_id=uuid.uuid4().hex,
+                    detail_json={"restored_guideline_id": prev.id, "restored_version": prev.version},
+                )
+            )
+            return {"rolled_back": _serialize_guideline(rec), "restored_active": _serialize_guideline(prev)}
+
     @api.get("/v1/guidelines")
-    def list_guidelines(principal: CurrentUser, project_id: str = Query(...)):
+    def list_guidelines(
+        principal: CurrentUser,
+        project_id: str = Query(...),
+        active_only: bool = Query(default=False),
+    ):
         with service.db.Session() as s:
             project = s.get(Project, project_id)
             if project is None:
@@ -506,25 +883,14 @@ def create_hosted_app(service: HostedService) -> FastAPI:
                 enforce_project_scope(principal, project.organization_id, project.id)
             except TenantAccessError as exc:
                 raise _map_errors(exc) from None
-            rows = list(
-                s.scalars(
-                    select(GuidelineRecord).where(
-                        GuidelineRecord.organization_id == principal.organization_id,
-                        GuidelineRecord.project_id == project.id,
-                    )
-                ).all()
+            q = select(GuidelineRecord).where(
+                GuidelineRecord.organization_id == principal.organization_id,
+                GuidelineRecord.project_id == project.id,
             )
-        return [
-            {
-                "id": g.id,
-                "class_name": g.class_name,
-                "text": g.text,
-                "version": g.version,
-                "status": g.status,
-                "approved_by": g.approved_by,
-            }
-            for g in rows
-        ]
+            if active_only:
+                q = q.where(GuidelineRecord.status.in_(("active", "approved")))
+            rows = list(s.scalars(q.order_by(GuidelineRecord.lineage_id, GuidelineRecord.version)).all())
+        return [_serialize_guideline(g) for g in rows]
 
     @api.get("/v1/audit")
     def list_audit(principal: CurrentUser, limit: int = Query(default=100, ge=1, le=500)):

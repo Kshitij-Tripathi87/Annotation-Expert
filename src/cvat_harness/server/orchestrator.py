@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from ..datasets.validators import assert_license_allowed
 from .auth import Principal
 from .contracts import (
     ChunkApprovalRequest,
@@ -307,6 +308,17 @@ class Orchestrator:
         enforce_role(principal, Role.ANNOTATOR)
         # Idempotency check before creating a second run.
         with self.db.Session() as s:
+            if req.commercial_target:
+                target_job = s.scalar(
+                    select(CvatJobRecord).where(
+                        CvatJobRecord.organization_id == principal.organization_id,
+                        CvatJobRecord.project_id == req.project_id,
+                        CvatJobRecord.task_id == req.task_id,
+                        CvatJobRecord.job_id == req.job_id,
+                    )
+                )
+                tier = target_job.license_tier if target_job is not None else "unknown"
+                assert_license_allowed(tier, commercial_target=True)
             existing = s.scalar(
                 select(HostedRun).where(
                     HostedRun.organization_id == principal.organization_id,
@@ -541,6 +553,30 @@ class Orchestrator:
             trace_id=trace_id,
         )
         return self.get_run(principal, run_id)
+
+    def issue_approval_challenge(
+        self,
+        principal: Principal,
+        run_id: str,
+        chunk_index: int,
+        *,
+        ttl_seconds: int = 300,
+    ) -> dict[str, Any]:
+        with self.db.Session() as s:
+            run = s.get(HostedRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            enforce_project_scope(principal, run.organization_id, run.project_id)
+            enforce_role(principal, Role.ANNOTATOR)
+            org_id, proj_id = run.organization_id, run.project_id
+        return self.writeback.issue_approval_challenge(
+            organization_id=org_id,
+            project_id=proj_id,
+            user_id=principal.user_id,
+            run_id=run_id,
+            chunk_index=chunk_index,
+            ttl_seconds=ttl_seconds,
+        )
 
     def approve_chunk(
         self,

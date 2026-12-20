@@ -10,7 +10,7 @@ from ..datasets.validators import inspect_and_normalize_thermal
 from .agent_loop import AgentLoop, GatewayPlannerBackend, RuleBasedPlannerBackend
 from .auth import TokenAuthenticator
 from .contracts import ModelRole, Role
-from .db import CvatJobRecord, SaaSDatabase
+from .db import CvatJobRecord, ExemplarRecord, GuidelineRecord, SaaSDatabase
 from .events import EventLog
 from .model_gateway import ModelGateway
 from .model_registry import ModelRegistry
@@ -280,6 +280,50 @@ def _build_default_handlers(
             "provenance": "deterministic_rules",
         }
 
+    def retrieve_exemplars(args, ctx, _principal):
+        limit = int(getattr(args, "limit", 5) or 5)
+        class_name = getattr(args, "class_name", None)
+        with db.Session() as s:
+            ex_q = select(ExemplarRecord).where(
+                ExemplarRecord.organization_id == ctx.organization_id,
+                ExemplarRecord.project_id == ctx.project_id,
+            )
+            if class_name:
+                ex_q = ex_q.where(ExemplarRecord.class_name == class_name)
+            ex_rows = list(s.scalars(ex_q.order_by(ExemplarRecord.created_at.desc()).limit(limit)).all())
+            gl_rows = list(
+                s.scalars(
+                    select(GuidelineRecord).where(
+                        GuidelineRecord.organization_id == ctx.organization_id,
+                        GuidelineRecord.project_id == ctx.project_id,
+                        GuidelineRecord.status.in_(("active", "approved")),
+                    )
+                ).all()
+            )
+        guidelines = [
+            {
+                "id": g.id,
+                "lineage_id": g.lineage_id,
+                "class_name": g.class_name,
+                "text": g.text,
+                "version": g.version,
+                "status": g.status,
+            }
+            for g in gl_rows
+            if not class_name or g.class_name in (None, "", class_name)
+        ]
+        exemplars = [
+            {
+                "id": e.id,
+                "class_name": e.class_name,
+                "embedding_ref": e.embedding_ref,
+                "quality": e.quality,
+                "source": e.source,
+            }
+            for e in ex_rows
+        ]
+        return {"exemplars": exemplars, "guidelines": guidelines[:limit], "provenance": "deterministic_rules"}
+
     return {
         "get_active_context": get_active_context,
         "list_authorized_jobs": list_authorized_jobs,
@@ -288,6 +332,7 @@ def _build_default_handlers(
         "run_detector": run_detector,
         "run_segmenter": run_segmenter,
         "verify_proposal": verify_proposal,
+        "retrieve_exemplars": retrieve_exemplars,
     }
 
 

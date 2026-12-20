@@ -26,6 +26,18 @@ class VoiceGatewayError(RuntimeError):
     """Speech provider unavailable or returned an invalid response."""
 
 
+def is_cloud_voice_allowed(deployment_policy: dict[str, Any] | None) -> bool:
+    """Enforce C5: block managed cloud voice in air-gapped/on-prem orgs or when explicitly disabled."""
+    if not isinstance(deployment_policy, dict):
+        return True
+    if deployment_policy.get("allow_cloud_voice") is False:
+        return False
+    profile = str(deployment_policy.get("deployment_profile", "")).strip().lower()
+    if profile in {"on_prem", "air_gapped"} and deployment_policy.get("allow_cloud_voice") is not True:
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class VoiceTranscript:
     transcript: str
