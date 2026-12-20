@@ -1,0 +1,46 @@
+# Logical target/tool plan. These are contracts to implement, not existing tools.
+gateway:
+  name: pvh-mission-gateway
+  protocol: MCP
+  inboundAuthentication: AWS_IAM
+  description: Narrow delegation interface from the Mission Supervisor to CVAT-HARNESS.
+
+harness_visible_tools:
+  - targetName: pvh-agent
+    toolName: submit_annotation_task
+    purpose: Submit a confirmed, scope-bound task envelope to the separate Annotation Agent.
+    mutability: creates_run_request_only
+    approval: not_applicable
+  - targetName: pvh-agent
+    toolName: get_annotation_run
+    purpose: Read actual run and stage status by authorized run reference.
+    mutability: read_only
+  - targetName: pvh-agent
+    toolName: get_annotation_result
+    purpose: Retrieve proposal summaries, QA and scoped evidence references.
+    mutability: read_only
+  - targetName: pvh-agent
+    toolName: request_human_review
+    purpose: Prepare a human review request; cannot approve or mutate CVAT.
+    mutability: review_request_only
+  - targetName: pvh-context
+    toolName: get_authorized_cvat_context
+    purpose: Retrieve currently authorized CVAT project/job/label/frame context.
+    mutability: read_only
+
+not_exposed_to_harness:
+  - raw_sam3_inference
+  - raw_sam31_video_session_control
+  - raw_pixel_tracker_state_mutation
+  - raw_optical_flow_workers
+  - arbitrary_filesystem
+  - shell
+  - arbitrary_sql
+  - credentials_or_secret_retrieval
+  - approve_annotation
+  - write_cvat_annotations
+  - undo_cvat_mutation
+  - change_policy_or_model_allowlist
+
+runtime_agent_gateway:
+  recommendedSeparation: separate_gateway_or_separate_target_group
