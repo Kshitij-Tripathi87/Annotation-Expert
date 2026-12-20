@@ -72,6 +72,10 @@ def main(argv=None):
                     help="override voice provider ('local' offline Whisper/SAPI5 or 'sarvam' Saaras v4/Bulbul v4-flash/105B)")
     ap.add_argument("--allow-cloud-voice", action="store_true",
                     help="explicitly allow cloud voice (e.g. Sarvam) for this session; blocked by default")
+    ap.add_argument("--auto-start-vlm", action="store_true",
+                    help="automatically start local llama-server.exe with Qwen3-VL-4B when present")
+    ap.add_argument("--vlm-port", type=int, default=8080,
+                    help="loopback port for local llama-server VLM (default: 8080)")
     ap.add_argument("--demo-frames", type=int, default=None,
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
@@ -306,6 +310,34 @@ def main(argv=None):
                 on_wake=lambda tail: agent.wake_triggered.emit(tail),
                 sample_rate=user_cfg.voice.sample_rate,
             )
+        from ..local_core import (
+            ComputerUseEngine,
+            LlamaServerManager,
+            LocalCapableSupervisor,
+            LocalMemoryStore,
+            LocalVisionBrain,
+        )
+
+        vlm_mgr = LlamaServerManager(port=a.vlm_port)
+        if a.auto_start_vlm and not vlm_mgr.is_healthy()[0]:
+            try:
+                print("Starting local llama-server (Qwen3-VL-4B-Instruct)...", flush=True)
+                vlm_mgr.start(wait_seconds=90.0)
+                app.aboutToQuit.connect(vlm_mgr.stop)
+            except Exception as exc:
+                print(f"Could not start local llama-server: {exc}", file=sys.stderr)
+
+        def _paint_overlay(w: int, h: int, regions: list) -> None:
+            overlay.set_image_size(w, h)
+            overlay.show_frame(0, regions, len(regions), len(regions))
+            overlay.show()
+
+        local_sup = LocalCapableSupervisor(
+            brain=LocalVisionBrain(vlm_mgr.openai_url, model="qwen3-vl-4b", allow_remote=user_cfg.privacy.allow_remote_vlm),
+            computer=ComputerUseEngine(),
+            memory=LocalMemoryStore(),
+            on_overlay=_paint_overlay,
+        )
         agent = LocalScreenAgent(
             user_cfg,
             glow,
@@ -315,6 +347,7 @@ def main(argv=None):
             tts=tts,
             chat_brain=chat_brain,
             wake_listener=wake_listener,
+            local_supervisor=local_sup,
         )
         if wake_listener is not None and user_cfg.voice.wake_word_enabled:
             try:

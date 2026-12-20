@@ -212,6 +212,7 @@ class LocalScreenAgent(QObject):
         screen_grabber: Callable[[], np.ndarray] = default_screen_grab_rgb,
         window_reader: Callable[[], ForegroundWindowInfo] = get_foreground_window_info,
         vlm_factory: Callable[[str, str], Any] | None = None,
+        local_supervisor: Any | None = None,
         persist_settings: bool = True,
     ) -> None:
         super().__init__()
@@ -230,6 +231,9 @@ class LocalScreenAgent(QObject):
         self.screen_grabber = screen_grabber
         self.window_reader = window_reader
         self._vlm_factory = vlm_factory or (lambda url, model: OpenAICompatVLM(url, model, timeout=25.0))
+        self.local_supervisor = local_supervisor
+        self._pending_supervisor_action: dict[str, Any] | None = None
+        self._pending_supervisor_goal: str | None = None
         self._persist_settings = persist_settings
         self._pending_action_command: str | None = None
         self._pending_challenge: ConfirmationChallenge | None = None
@@ -477,6 +481,9 @@ class LocalScreenAgent(QObject):
             self.confirm_pending_action(method="dual_factor_verbal", verbal_phrase=cleaned)
             return
         intent = classify_voice_intent(cleaned)
+        if self.local_supervisor is not None and intent != "clear_overlay":
+            self._run_supervisor_async(cleaned)
+            return
         if intent == "clear_overlay":
             if self.overlay is not None:
                 self.overlay.clear()
@@ -520,6 +527,56 @@ class LocalScreenAgent(QObject):
         )
         return f"{count} region{'s' if count != 1 else ''} overlaid", reply
 
+    def _run_supervisor_async(self, goal: str, *, confirmed_pending: dict[str, Any] | None = None) -> None:
+        self.glow_hud.summon()
+        self.glow_hud.set_state("running", title="Thinking & looking", subtitle=goal, step_index=1)
+
+        def _worker() -> None:
+            try:
+                def _on_step(st) -> None:
+                    tname = st.decision.get("tool_name")
+                    if tname:
+                        self.glow_hud.set_state("running", title=f"Running {tname}", subtitle=goal, step_index=2)
+
+                trace = self.local_supervisor.run_goal(
+                    goal,
+                    max_steps=6,
+                    auto_execute_reversible=True,
+                    confirmed_pending=confirmed_pending,
+                    on_step=_on_step,
+                )
+                if trace.status == "unavailable":
+                    # Honest fallback to lightweight telemetry if llama-server isn't started yet.
+                    title, reply = self.analyze_screen(goal)
+                    self.result_ready.emit(title, reply)
+                    return
+                if trace.status == "awaiting_confirmation" and trace.pending_confirmation is not None:
+                    self._pending_supervisor_action = trace.pending_confirmation
+                    self._pending_supervisor_goal = goal
+                    challenge = self._issue_local_challenge(
+                        f"{trace.pending_confirmation['tool_name']}: {trace.pending_confirmation.get('arguments', {})}"
+                    )
+                    self._pending_action_command = challenge.command
+                    self._pending_challenge = challenge
+                    self.glow_hud.set_state(
+                        "confirm",
+                        quote=trace.pending_confirmation["tool_name"],
+                        subtitle=trace.spoken_reply,
+                        scope=challenge.scope_label,
+                        digest=challenge.payload_digest,
+                        revision=challenge.base_revision,
+                        expires_in_seconds=challenge.ttl_seconds,
+                        step_index=2,
+                    )
+                    self._speak(f"Please confirm on screen: {trace.spoken_reply}")
+                    return
+                title = "Done" if trace.status == "completed" else trace.status.replace("_", " ").title()
+                self.result_ready.emit(title, trace.spoken_reply)
+            except Exception as exc:
+                self.error_arrived.emit(f"Local agent error: {exc}")
+
+        threading.Thread(target=_worker, name="pvh-local-sup", daemon=True).start()
+
     def confirm_pending_action(
         self,
         *,
@@ -531,6 +588,8 @@ class LocalScreenAgent(QObject):
         if challenge is None or not cmd or self.glow_hud.state != "confirm":
             self._pending_action_command = None
             self._pending_challenge = None
+            self._pending_supervisor_action = None
+            self._pending_supervisor_goal = None
             self.glow_hud.set_state("error", title="No active review", subtitle="On-screen review is required first.", meta="Nothing executed")
             return
         if challenge.is_expired():
@@ -539,13 +598,22 @@ class LocalScreenAgent(QObject):
         if method == "verbal_only":
             self._pending_action_command = None
             self._pending_challenge = None
+            self._pending_supervisor_action = None
+            self._pending_supervisor_goal = None
             self.glow_hud.set_state("error", title="Review required", subtitle="Verbal-only confirmation is blocked.", meta="Nothing executed")
             return
         if method == "dual_factor_verbal" and not is_strict_affirmative_phrase(verbal_phrase):
             return
+        sup_pending = self._pending_supervisor_action
+        sup_goal = self._pending_supervisor_goal
         self._pending_action_command = None
         self._pending_challenge = None
+        self._pending_supervisor_action = None
+        self._pending_supervisor_goal = None
         self._last_confirmation_method = method
+        if sup_pending is not None and sup_goal and self.local_supervisor is not None:
+            self._run_supervisor_async(sup_goal, confirmed_pending=sup_pending)
+            return
         low = cmd.lower()
         if any(tok in low for tok in ("segment", "mask", "box", "region", "target")):
             self.glow_hud.summon()
@@ -606,7 +674,14 @@ class LocalScreenAgent(QObject):
     def cancel_active(self) -> None:
         self._pending_action_command = None
         self._pending_challenge = None
+        self._pending_supervisor_action = None
+        self._pending_supervisor_goal = None
         self._ptt_active = False
+        if self.local_supervisor is not None:
+            try:
+                self.local_supervisor.abort()
+            except Exception:
+                pass
         self.tts.stop()
         if self.voice is not None and hasattr(self.voice, "cancel"):
             self.voice.cancel()
