@@ -45,6 +45,7 @@ def _build_default_handlers(
     adapter: Any | None,
     adapter_resolver: Callable[[str, str], Any] | None,
     gateway: ModelGateway,
+    segmenter_tools: Any | None = None,
 ) -> dict[str, Callable]:
     def _resolve_adapter(org_id: str, project_id: str) -> Any | None:
         if adapter_resolver is not None:
@@ -159,14 +160,113 @@ def _build_default_handlers(
         # Never fabricate detections when no detector endpoint is configured.
         artifact = gateway.registry.resolve_role(ModelRole.DETECTOR, ctx.organization_id)
         if artifact is None or artifact.status != "approved":
-            return {"candidates": [], "unresolved_frames": list(range(args.frame_start, args.frame_end + 1)), "provenance": "deterministic_rules"}
-        return {"candidates": [], "unresolved_frames": [], "provenance": "provisional_fallback"}
+            return {
+                "candidates": [],
+                "unresolved_frames": list(range(args.frame_start, args.frame_end + 1)),
+                "provenance": "deterministic_rules",
+            }
+        ad = _resolve_adapter(ctx.organization_id, ctx.project_id)
+        if ad is None or not hasattr(ad, "get_frame"):
+            return {
+                "candidates": [],
+                "unresolved_frames": list(range(args.frame_start, args.frame_end + 1)),
+                "provenance": "deterministic_rules",
+            }
+        allowed = list(args.classes) or (list(ad.get_label_names(args.task_id)) if hasattr(ad, "get_label_names") else [])
+        candidates: list[dict[str, Any]] = []
+        unresolved: list[int] = []
+        provenance = "deterministic_rules"
+        for fidx in range(args.frame_start, args.frame_end + 1):
+            try:
+                img = ad.get_frame(args.task_id, fidx)
+                h, w = int(img.shape[0]), int(img.shape[1])
+                res = gateway.chat_json(
+                    ModelRole.DETECTOR,
+                    ctx.organization_id,
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Return JSON ONLY: {\"boxes\": [{\"x_min\":0-1,\"y_min\":0-1,\"x_max\":0-1,\"y_max\":0-1,"
+                                "\"label\":\"<allowed>\",\"score\":0-1}]}. Use only allowed labels."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Task {args.task_id} frame {fidx} ({w}x{h}), allowed labels={allowed}.",
+                        },
+                    ],
+                    trace_id=ctx.trace_id,
+                )
+                provenance = res.provenance
+                raw_boxes = res.data.get("boxes", [])
+                if not isinstance(raw_boxes, list):
+                    unresolved.append(fidx)
+                    continue
+                for b in raw_boxes:
+                    if not isinstance(b, dict):
+                        continue
+                    lbl = str(b.get("label", ""))
+                    if allowed and lbl not in allowed:
+                        continue
+                    try:
+                        x1, y1, x2, y2 = float(b["x_min"]), float(b["y_min"]), float(b["x_max"]), float(b["y_max"])
+                        sc = float(b["score"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0 and 0.0 <= sc <= 1.0):
+                        continue
+                    candidates.append(
+                        {
+                            "frame": fidx,
+                            "label": lbl,
+                            "box": [int(round(x1 * w)), int(round(y1 * h)), int(round(x2 * w)), int(round(y2 * h))],
+                            "score": sc,
+                        }
+                    )
+            except Exception:
+                unresolved.append(fidx)
+        return {"candidates": candidates, "unresolved_frames": unresolved, "provenance": provenance}
 
     def run_segmenter(args, ctx, _principal):
+        if segmenter_tools is not None:
+            ad = _resolve_adapter(ctx.organization_id, ctx.project_id)
+            if ad is not None and hasattr(ad, "get_frame"):
+                from ..backends.vision_tools import VisionCallContext
+
+                allowed = tuple(args.classes) or tuple(ad.get_label_names(args.task_id) if hasattr(ad, "get_label_names") else ())
+                vctx = VisionCallContext(
+                    organization_id=ctx.organization_id,
+                    project_id=ctx.project_id,
+                    task_id=args.task_id,
+                    job_id=ctx.job_id or 0,
+                    run_id=ctx.run_id,
+                    frame_start=args.frame_start,
+                    frame_end=args.frame_end,
+                    allowed_labels=allowed,
+                )
+                candidates: list[dict[str, Any]] = []
+                unresolved: list[int] = []
+                for fidx in range(args.frame_start, args.frame_end + 1):
+                    try:
+                        img = ad.get_frame(args.task_id, fidx)
+                        for lbl in allowed:
+                            for prop in segmenter_tools.segment_frame(vctx, img, frame=fidx, label=lbl):
+                                candidates.append(
+                                    {
+                                        "frame": fidx,
+                                        "label": prop.label,
+                                        "box": list(prop.box),
+                                        "score": float(prop.score),
+                                    }
+                                )
+                    except Exception:
+                        unresolved.append(fidx)
+                return {"candidates": candidates, "unresolved_frames": unresolved, "provenance": "local_model"}
         artifact = gateway.registry.resolve_role(ModelRole.SEGMENTER, ctx.organization_id)
         if artifact is None or artifact.status != "approved":
             return {"candidates": [], "unresolved_frames": list(range(args.frame_start, args.frame_end + 1)), "provenance": "deterministic_rules"}
-        return {"candidates": [], "unresolved_frames": [], "provenance": "provisional_fallback"}
+        return {"candidates": [], "unresolved_frames": list(range(args.frame_start, args.frame_end + 1)), "provenance": "provisional_fallback"}
 
     def verify_proposal(args, _ctx, _principal):
         accepted = sum(1 for p in args.proposals if float(p.get("score", 0.0)) >= 0.85)
@@ -204,6 +304,7 @@ def build_hosted_service(
     model_gateway: ModelGateway | None = None,
     dispatcher: ToolDispatcher | None = None,
     agent_loop: AgentLoop | None = None,
+    segmenter_tools: Any | None = None,
 ) -> HostedService:
     db.create_all()
     events = EventLog(db)
@@ -211,7 +312,7 @@ def build_hosted_service(
     writeback = WritebackService(db, adapter, adapter_resolver=adapter_resolver)
     orchestrator = Orchestrator(db, queue, events, writeback, model_gateway=gateway)
     active_dispatcher = dispatcher or build_default_dispatcher(
-        handlers=_build_default_handlers(db, adapter, adapter_resolver, gateway)
+        handlers=_build_default_handlers(db, adapter, adapter_resolver, gateway, segmenter_tools=segmenter_tools)
     )
     active_loop = agent_loop or AgentLoop(
         active_dispatcher,

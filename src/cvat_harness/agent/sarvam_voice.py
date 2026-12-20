@@ -297,7 +297,13 @@ class SarvamVoiceTts:
         except Exception:
             pass
 
-    def speak(self, text: str, *, on_done: Callable[[], None] | None = None) -> None:
+    def speak(
+        self,
+        text: str,
+        *,
+        on_done: Callable[[], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
         clean = sanitize_spoken_text(text)
         if not clean:
             if on_done is not None:
@@ -323,8 +329,9 @@ class SarvamVoiceTts:
                     samples = samples.reshape(-1, 2)
                 sd = self._sd if self._sd is not None else _load_sounddevice()
                 sd.play(samples, samplerate=rate, blocking=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(f"Sarvam voice playback failed: {exc}")
             finally:
                 with self._lock:
                     self._speaking = False

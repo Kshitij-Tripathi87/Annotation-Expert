@@ -25,6 +25,7 @@ from PIL import Image
 from PySide6.QtCore import QObject, Signal
 
 from ..agent.perception import OpenAICompatVLM
+from ..agent.screen_proposer import propose_salient_regions
 from ..agent.tts import TtsEngine, build_local_tts
 from ..agent.wake_word import WakeWordListener
 from ..datasets.validators import inspect_and_normalize_thermal
@@ -69,6 +70,16 @@ _ACTION_KEYWORDS = (
 )
 
 
+_CLEAR_OVERLAY_KEYWORDS = (
+    "clear overlay",
+    "hide overlay",
+    "hide boxes",
+    "clear boxes",
+    "clear masks",
+    "clear screen",
+)
+
+
 def is_loopback_url(url: str) -> bool:
     parsed = urlparse((url or "").strip())
     if parsed.scheme not in {"http", "https"}:
@@ -77,8 +88,10 @@ def is_loopback_url(url: str) -> bool:
 
 
 def classify_voice_intent(transcript: str) -> str:
-    """Classify local command into ``readonly_screen`` vs ``confirm_action`` (conservative default)."""
+    """Classify local command into ``clear_overlay``, ``readonly_screen``, or ``confirm_action``."""
     low = " " + (transcript or "").strip().lower() + " "
+    if any(k in low for k in _CLEAR_OVERLAY_KEYWORDS):
+        return "clear_overlay"
     if any(k in low for k in _ACTION_KEYWORDS):
         return "confirm_action"
     if any(k in low for k in _READ_ONLY_KEYWORDS):
@@ -171,6 +184,7 @@ class LocalScreenAgent(QObject):
         glow_hud: Any,
         drawer_hud: Any | None = None,
         *,
+        overlay: Any | None = None,
         voice: Any | None = None,
         tts: TtsEngine | None = None,
         chat_brain: Any | None = None,
@@ -184,6 +198,7 @@ class LocalScreenAgent(QObject):
         self.settings = settings
         self.glow_hud = glow_hud
         self.drawer_hud = drawer_hud
+        self.overlay = overlay
         self.voice = voice
         self.tts: TtsEngine = tts or build_local_tts(
             voice_name=settings.voice.tts_voice,
@@ -385,6 +400,11 @@ class LocalScreenAgent(QObject):
                 self.wake_listener.resume()
             return
         intent = classify_voice_intent(cleaned)
+        if intent == "clear_overlay":
+            if self.overlay is not None:
+                self.overlay.clear()
+            self._on_result_ready("Overlay cleared", "Overlay cleared.")
+            return
         if intent == "confirm_action":
             self._pending_action_command = cleaned
             self.glow_hud.summon()
@@ -399,11 +419,44 @@ class LocalScreenAgent(QObject):
             return
         self._run_screen_analysis_async(cleaned)
 
+    def segment_screen(self, prompt: str) -> tuple[str, str]:
+        """Run deterministic salient/thermal mask proposals and paint onto click-through Overlay."""
+        rgb = self.screen_grabber()
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        proposals, stats = propose_salient_regions(rgb)
+        if self.overlay is not None:
+            self.overlay.set_image_size(w, h)
+            self.overlay.show_frame(0, proposals, len(proposals), len(proposals))
+            self.overlay.show()
+        count = stats["count"]
+        modality = "thermal" if stats["modality"] == "thermal_ir" else "RGB"
+        if count == 0:
+            return "No regions found", f"No high-contrast {modality} candidate regions stood out on screen."
+        reply = (
+            f"Highlighted {count} candidate {modality} region{'s' if count != 1 else ''} for review. "
+            "These are heuristic local masks, not a trained detector. Say clear overlay to hide them."
+        )
+        return f"{count} region{'s' if count != 1 else ''} overlaid", reply
+
     def confirm_pending_action(self) -> None:
         cmd = self._pending_action_command
         self._pending_action_command = None
         if not cmd:
             self.glow_hud.set_state("idle")
+            return
+        low = cmd.lower()
+        if any(tok in low for tok in ("segment", "mask", "box", "region", "target")):
+            self.glow_hud.summon()
+            self.glow_hud.set_state("running", title="Segmenting screen", subtitle=cmd, step_index=2)
+
+            def _seg_worker() -> None:
+                try:
+                    title, reply = self.segment_screen(cmd)
+                    self.result_ready.emit(title, reply)
+                except Exception as exc:
+                    self.error_arrived.emit(f"Local segmentation failed: {exc}")
+
+            threading.Thread(target=_seg_worker, name="pvh-local-seg", daemon=True).start()
             return
         self._run_screen_analysis_async(cmd)
 
@@ -432,7 +485,10 @@ class LocalScreenAgent(QObject):
             return
         if self.wake_listener is not None:
             self.wake_listener.pause()
-        self.tts.speak(text, on_done=self.tts_finished.emit)
+        try:
+            self.tts.speak(text, on_done=self.tts_finished.emit, on_error=self.error_arrived.emit)
+        except TypeError:
+            self.tts.speak(text, on_done=self.tts_finished.emit)
 
     def _on_tts_finished(self) -> None:
         if self.glow_hud.state == "speaking":

@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from ..datasets.validators import inspect_and_normalize_thermal
 from .auth import AuthError, Principal
@@ -75,7 +75,23 @@ def create_hosted_app(service: HostedService) -> FastAPI:
 
     @api.get("/ready")
     def ready():
-        return {"ready": True, "database": "configured", "queue": "configured"}
+        db_ok = False
+        try:
+            with service.db.engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            db_ok = True
+        except Exception:
+            db_ok = False
+        auth_count = len(getattr(service.auth, "_by_digest", {}))
+        models_count = len(getattr(service.model_registry, "_artifacts", {}))
+        payload = {
+            "ready": db_ok,
+            "database_ok": db_ok,
+            "queue_backend": type(service.queue).__name__,
+            "auth_principals_loaded": auth_count,
+            "models_registered": models_count,
+        }
+        return JSONResponse(status_code=200 if db_ok else 503, content=payload)
 
     @api.get("/v1/me")
     def me(principal: CurrentUser):

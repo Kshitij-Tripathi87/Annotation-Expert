@@ -239,7 +239,7 @@ def main(argv=None):
         from ..desktop.settings_dialog import SettingsDialog
         from ..desktop.user_settings import load_user_settings, save_user_settings
         from .glow_hud import GlowHud
-        from .ui import Hud
+        from .ui import Hud, Overlay
         from .voice import PushToTalkVoice, list_input_devices
 
         user_cfg = load_user_settings()
@@ -247,6 +247,7 @@ def main(argv=None):
             user_cfg.voice.provider = a.voice_provider
         app = QApplication.instance() or QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
+        overlay = Overlay()
         glow = GlowHud(
             corner=user_cfg.window.corner,
             exclude_from_capture=user_cfg.local_agent.exclude_hud_from_capture,
@@ -295,6 +296,7 @@ def main(argv=None):
             user_cfg,
             glow,
             drawer,
+            overlay=overlay,
             voice=voice,
             tts=tts,
             chat_brain=chat_brain,

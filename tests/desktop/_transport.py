@@ -6,6 +6,8 @@ from starlette.testclient import TestClient
 
 
 class TestClientTransport(httpx.BaseTransport):
+    __test__ = False
+
     def __init__(self, client: TestClient):
         self._client = client
 
