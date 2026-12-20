@@ -62,6 +62,11 @@ class HotkeySettings:
 @dataclass
 class VoiceSettings:
     enabled: bool = True
+    provider: str = "local"  # local | sarvam
+    sarvam_stt_mode: str = "codemix"
+    sarvam_tts_language: str = "en-IN"
+    sarvam_tts_speaker: str = "simran_en_customer"
+    sarvam_chat_enabled: bool = True
     wake_word_enabled: bool = False  # opt-in toggle for enterprise privacy
     wake_phrase: str = "hey vision"
     tts_enabled: bool = True

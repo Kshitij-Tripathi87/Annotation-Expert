@@ -18,6 +18,7 @@ build/
 agent_audit.jsonl
 *.wav
 *.mp4
+.env
 *.env
 .env.*
 secrets/

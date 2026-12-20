@@ -173,6 +173,7 @@ class LocalScreenAgent(QObject):
         *,
         voice: Any | None = None,
         tts: TtsEngine | None = None,
+        chat_brain: Any | None = None,
         wake_listener: WakeWordListener | None = None,
         screen_grabber: Callable[[], np.ndarray] = default_screen_grab_rgb,
         window_reader: Callable[[], ForegroundWindowInfo] = get_foreground_window_info,
@@ -189,6 +190,7 @@ class LocalScreenAgent(QObject):
             rate=settings.voice.tts_rate,
             enabled=settings.voice.tts_enabled,
         )
+        self.chat_brain = chat_brain
         self.wake_listener = wake_listener
         self.screen_grabber = screen_grabber
         self.window_reader = window_reader
@@ -201,6 +203,7 @@ class LocalScreenAgent(QObject):
         # Restore persisted position without snap-back.
         self.glow_hud.set_saved_position(settings.window.pos_x, settings.window.pos_y)
         self.glow_hud.corner = settings.window.corner
+        self.glow_hud._source_label = "SARVAM" if settings.voice.provider == "sarvam" else "LOCAL"
         self.glow_hud.set_wake_enabled(settings.voice.wake_word_enabled)
 
         # Wire thread-safe Qt signals.
@@ -353,11 +356,22 @@ class LocalScreenAgent(QObject):
             except Exception:
                 pass
 
-        # Honest deterministic fallback when no local VLM endpoint is responding.
-        hint = "This looks like a CVAT session. " if is_cvat else ""
+        # Honest deterministic context string (strictly grounded before optional Sarvam chat phrasing).
+        hint = "CVAT session detected. " if is_cvat else ""
+        base_context = (
+            f"{hint}Window: {win_label}. Resolution: {w}x{h} pixels. "
+            f"Modality: {modality}, {info.bit_depth}-bit, contrast span {contrast}."
+        )
+        if self.chat_brain is not None and self.settings.voice.provider == "sarvam" and self.settings.voice.sarvam_chat_enabled:
+            try:
+                spoken = self.chat_brain.reply(prompt, screen_context=base_context)
+                if spoken:
+                    self._last_screen_summary = spoken
+                    return ("CVAT · Sarvam" if is_cvat else "Sarvam reply"), spoken
+            except Exception:
+                pass
         reply = (
-            f"{hint}I see {win_label}, {w} by {h} pixels, {modality} imagery, "
-            f"{info.bit_depth}-bit with contrast span {contrast}. "
+            f"{base_context} "
             "No local vision model server is running yet, so start LM Studio or Ollama on localhost for full visual descriptions."
         )
         self._last_screen_summary = reply

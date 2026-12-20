@@ -68,6 +68,8 @@ def main(argv=None):
                     help="environment variable holding the user's hosted API bearer token")
     ap.add_argument("--voice-model-path", default=None,
                     help="optional local Faster-Whisper model directory for offline transcription")
+    ap.add_argument("--voice-provider", choices=["local", "sarvam"], default=None,
+                    help="override voice provider ('local' offline Whisper/SAPI5 or 'sarvam' Saaras v4/Bulbul v4-flash/105B)")
     ap.add_argument("--demo-frames", type=int, default=None,
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
@@ -241,6 +243,8 @@ def main(argv=None):
         from .voice import PushToTalkVoice, list_input_devices
 
         user_cfg = load_user_settings()
+        if a.voice_provider:
+            user_cfg.voice.provider = a.voice_provider
         app = QApplication.instance() or QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
         glow = GlowHud(
@@ -249,28 +253,53 @@ def main(argv=None):
         )
         drawer = Hud(corner=user_cfg.window.corner, width=user_cfg.window.width, supervised_only=True)
         voice = None
+        tts = None
+        chat_brain = None
         wake_listener = None
         if user_cfg.voice.enabled:
             from .wake_word import WakeWordListener
 
-            mpath = a.voice_model_path or None
-            voice = PushToTalkVoice(
-                model_size=user_cfg.voice.model,
-                device=user_cfg.voice.device,
-                compute_type=user_cfg.voice.compute_type,
-                language=user_cfg.voice.language,
-                sample_rate=user_cfg.voice.sample_rate,
-                max_seconds=user_cfg.voice.max_seconds,
-                local_model_path=mpath,
-                local_files_only=user_cfg.voice.local_files_only,
-            )
+            if user_cfg.voice.provider == "sarvam":
+                from .sarvam_voice import SarvamConversationBrain, SarvamVoiceStt, SarvamVoiceTts
+
+                voice = SarvamVoiceStt(
+                    mode=user_cfg.voice.sarvam_stt_mode,
+                    sample_rate=user_cfg.voice.sample_rate,
+                    max_seconds=min(user_cfg.voice.max_seconds, 12),
+                )
+                tts = SarvamVoiceTts(
+                    language_code=user_cfg.voice.sarvam_tts_language,
+                    speaker=user_cfg.voice.sarvam_tts_speaker,
+                )
+                if user_cfg.voice.sarvam_chat_enabled:
+                    chat_brain = SarvamConversationBrain()
+            else:
+                mpath = a.voice_model_path or None
+                voice = PushToTalkVoice(
+                    model_size=user_cfg.voice.model,
+                    device=user_cfg.voice.device,
+                    compute_type=user_cfg.voice.compute_type,
+                    language=user_cfg.voice.language,
+                    sample_rate=user_cfg.voice.sample_rate,
+                    max_seconds=user_cfg.voice.max_seconds,
+                    local_model_path=mpath,
+                    local_files_only=user_cfg.voice.local_files_only,
+                )
             wake_listener = WakeWordListener(
                 phrase=user_cfg.voice.wake_phrase,
                 transcribe_fn=voice.transcribe,
                 on_wake=lambda tail: agent.wake_triggered.emit(tail),
                 sample_rate=user_cfg.voice.sample_rate,
             )
-        agent = LocalScreenAgent(user_cfg, glow, drawer, voice=voice, wake_listener=wake_listener)
+        agent = LocalScreenAgent(
+            user_cfg,
+            glow,
+            drawer,
+            voice=voice,
+            tts=tts,
+            chat_brain=chat_brain,
+            wake_listener=wake_listener,
+        )
         if wake_listener is not None and user_cfg.voice.wake_word_enabled:
             try:
                 wake_listener.start()
