@@ -251,8 +251,9 @@ class Hud(QWidget):
     transcript_confirmed = Signal(str)
     answered = Signal(bool)
     chunk_answered = Signal(str)                     # approve | reject | stop
+    position_changed = Signal(int, int, str)         # x, y, screen_name
 
-    def __init__(self, corner: str = "top-right", width: int = 380, supervised_only: bool = False):
+    def __init__(self, corner: str = "center", width: int = 380, supervised_only: bool = False):
         super().__init__()
         self.setObjectName("hud")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
@@ -264,6 +265,8 @@ class Hud(QWidget):
         self.supervised_only = supervised_only
         self.compact = False
         self._drag_offset: Optional[QPoint] = None
+        self._user_moved = False
+        self._saved_pos: Optional[QPoint] = None
         self._pending_text = ""
 
         v = QVBoxLayout(self); v.setContentsMargins(14, 12, 14, 12); v.setSpacing(7)
@@ -378,13 +381,48 @@ class Hud(QWidget):
         p.setPen(QPen(QColor(44, 90, 115, 220), 1.5))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 16, 16)
 
-    # -- placement
+    # -- placement (center default; preserves user-dragged position across updates)
+    def set_saved_position(self, x: int | None, y: int | None) -> None:
+        if x is not None and y is not None:
+            self._saved_pos = QPoint(int(x), int(y))
+            self._user_moved = True
+        else:
+            self._saved_pos = None
+            self._user_moved = False
+
+    def reset_to_center(self, screen_rect: Optional[QRect] = None) -> None:
+        self.corner = "center"
+        self._user_moved = False
+        self._saved_pos = None
+        self.place(screen_rect)
+
+    def _clamp_to_virtual_desktop(self, pt: QPoint) -> QPoint:
+        screens = QApplication.screens()
+        if not screens:
+            return pt
+        bounds = screens[0].availableGeometry()
+        for scr in screens[1:]:
+            bounds = bounds.united(scr.availableGeometry())
+        cx = max(bounds.left(), min(pt.x(), max(bounds.left(), bounds.right() - self.width())))
+        cy = max(bounds.top(), min(pt.y(), max(bounds.top(), bounds.bottom() - self.height())))
+        return QPoint(cx, cy)
+
     def place(self, screen_rect: Optional[QRect] = None) -> None:
-        r = screen_rect or QApplication.primaryScreen().availableGeometry()
         self.adjustSize()
-        x = r.right() - self.width() - 16 if "right" in self.corner else r.left() + 16
-        y = r.top() + 16 if "top" in self.corner else r.bottom() - self.height() - 16
-        self.move(QPoint(x, y))
+        if self._user_moved and self._saved_pos is not None:
+            self.move(self._clamp_to_virtual_desktop(self._saved_pos))
+            return
+        r = screen_rect or (QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else QRect(0, 0, 1280, 720))
+        if self.corner == "center":
+            x = r.center().x() - self.width() // 2
+            y = r.center().y() - self.height() // 2
+        elif self.corner == "top-center":
+            x = r.center().x() - self.width() // 2
+            y = r.top() + 20
+        else:
+            x = r.right() - self.width() - 16 if "right" in self.corner else r.left() + 16
+            y = r.top() + 16 if "top" in self.corner else r.bottom() - self.height() - 16
+        self.move(self._clamp_to_virtual_desktop(QPoint(x, y)))
 
     def summon(self) -> None:
         self.show(); self.place(); self.raise_(); self.activateWindow(); self.input.setFocus()
@@ -450,7 +488,7 @@ class Hud(QWidget):
         self.place()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 42:
+        if event.button() == Qt.MouseButton.LeftButton:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
             return
@@ -458,14 +496,21 @@ class Hud(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            target = self._clamp_to_virtual_desktop(event.globalPosition().toPoint() - self._drag_offset)
+            self._user_moved = True
+            self._saved_pos = target
+            self.move(target)
             event.accept()
             return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self._drag_offset is not None:
+            pos = self.pos()
+            self._saved_pos = pos
             self._drag_offset = None
+            scr = self.screen()
+            self.position_changed.emit(pos.x(), pos.y(), scr.name() if scr else "primary")
             event.accept()
             return
         super().mouseReleaseEvent(event)

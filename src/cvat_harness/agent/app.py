@@ -54,8 +54,12 @@ def main(argv=None):
     ap.add_argument("--agent-config", default=None,
                     help="agent YAML (defaults to the bundled config)")
     ap.add_argument("--demo", action="store_true", help="use a built-in synthetic task, no CVAT needed")
+    ap.add_argument("--local-screen", action="store_true",
+                    help="launch zero-credential local-first glowing center HUD (default when no --server-url is set)")
     ap.add_argument("--ui-preview", action="store_true",
                     help="render the actual Qt HUD with clearly labeled SIMULATED PREVIEW context")
+    ap.add_argument("--ui-preview-states", default=None,
+                    help="render PNG previews of all GlowHud states (idle, listening, running, confirm, speaking) into directory")
     ap.add_argument("--screenshot", default=None,
                     help="save a PNG screenshot of the HUD in --ui-preview mode and exit")
     ap.add_argument("--server-url", default=None,
@@ -67,6 +71,33 @@ def main(argv=None):
     ap.add_argument("--demo-frames", type=int, default=None,
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
+    if a.ui_preview_states:
+        from pathlib import Path
+        if sys.platform == "win32" and not os.environ.get("QT_QPA_FONTDIR"):
+            win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+            if win_fonts.is_dir():
+                os.environ["QT_QPA_FONTDIR"] = str(win_fonts)
+        from PySide6.QtWidgets import QApplication
+        from .glow_hud import GlowHud
+
+        out_dir = Path(a.ui_preview_states)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        app = QApplication.instance() or QApplication(sys.argv)
+        gh = GlowHud(corner="center", exclude_from_capture=False)
+        samples = [
+            ("idle", dict(title="Project Vision", subtitle="Say “Hey Vision” or tap Speak", meta="Local · Zero credentials", step_index=0)),
+            ("listening", dict(subtitle="What is on my screen right now?")),
+            ("running", dict(title="Looking at screen", subtitle="HIT-UAV Thermal detected", meta="3s · LOCAL", step_index=1)),
+            ("confirm", dict(quote="Segment visible vehicles on screen?", subtitle="Supervised local gate", meta="Zero external creds", step_index=2)),
+            ("speaking", dict(title="CVAT detected", subtitle="I see a thermal IR frame, 640×512. No local VLM is running yet.", meta="Offline Windows TTS", step_index=3)),
+        ]
+        for state_name, kwargs in samples:
+            gh.set_state(state_name, **kwargs)
+            gh.show()
+            app.processEvents()
+            gh.grab().save(str(out_dir / f"glow_{state_name}.png"), "PNG")
+        print(f"Saved GlowHud state previews to {out_dir}")
+        return
     if a.ui_preview:
         from pathlib import Path
         if sys.platform == "win32" and not os.environ.get("QT_QPA_FONTDIR"):
@@ -199,6 +230,88 @@ def main(argv=None):
         except Exception as exc:
             print("Global triggers unavailable:", exc, file=sys.stderr)
         hud.summon()
+        sys.exit(app.exec())
+    if a.local_screen or (not a.server_url and not a.demo and not a.config):
+        from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
+        from ..desktop.local_screen_agent import LocalScreenAgent
+        from ..desktop.settings_dialog import SettingsDialog
+        from ..desktop.user_settings import load_user_settings, save_user_settings
+        from .glow_hud import GlowHud
+        from .ui import Hud
+        from .voice import PushToTalkVoice, list_input_devices
+
+        user_cfg = load_user_settings()
+        app = QApplication.instance() or QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(False)
+        glow = GlowHud(
+            corner=user_cfg.window.corner,
+            exclude_from_capture=user_cfg.local_agent.exclude_hud_from_capture,
+        )
+        drawer = Hud(corner=user_cfg.window.corner, width=user_cfg.window.width, supervised_only=True)
+        voice = None
+        wake_listener = None
+        if user_cfg.voice.enabled:
+            from .wake_word import WakeWordListener
+
+            mpath = a.voice_model_path or None
+            voice = PushToTalkVoice(
+                model_size=user_cfg.voice.model,
+                device=user_cfg.voice.device,
+                compute_type=user_cfg.voice.compute_type,
+                language=user_cfg.voice.language,
+                sample_rate=user_cfg.voice.sample_rate,
+                max_seconds=user_cfg.voice.max_seconds,
+                local_model_path=mpath,
+                local_files_only=user_cfg.voice.local_files_only,
+            )
+            wake_listener = WakeWordListener(
+                phrase=user_cfg.voice.wake_phrase,
+                transcribe_fn=voice.transcribe,
+                on_wake=lambda tail: agent.wake_triggered.emit(tail),
+                sample_rate=user_cfg.voice.sample_rate,
+            )
+        agent = LocalScreenAgent(user_cfg, glow, drawer, voice=voice, wake_listener=wake_listener)
+        if wake_listener is not None and user_cfg.voice.wake_word_enabled:
+            try:
+                wake_listener.start()
+            except Exception as exc:
+                print("Wake-word listener unavailable:", exc, file=sys.stderr)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            tray = QSystemTrayIcon(app.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon), app)
+            tmenu = QMenu()
+            tmenu.addAction("Show HUD").triggered.connect(glow.summon)
+            tmenu.addAction("Reset to Center").triggered.connect(glow.reset_to_center)
+            tmenu.addAction("Open Inspector Drawer").triggered.connect(drawer.summon)
+            tmenu.addAction("Quit").triggered.connect(app.quit)
+            tray.setContextMenu(tmenu)
+            tray.show()
+
+        def open_local_settings():
+            try:
+                mics = [d["name"] for d in list_input_devices()]
+            except Exception:
+                mics = []
+            dlg = SettingsDialog(user_cfg, glow, input_devices=mics)
+            dlg.settings_saved.connect(lambda cfg: (save_user_settings(cfg), glow.set_wake_enabled(cfg.voice.wake_word_enabled)))
+            dlg.exec()
+
+        glow.settings_clicked.connect(open_local_settings)
+        drawer.settings_clicked.connect(open_local_settings)
+        try:
+            from PySide6.QtCore import QObject, Signal
+            from .triggers import start_triggers
+
+            class _LocalHotkeyBridge(QObject):
+                summon_sig = Signal()
+
+            bridge = _LocalHotkeyBridge()
+            bridge.summon_sig.connect(glow.summon)
+            hotkey = user_cfg.hotkeys.summon.lower().replace("ctrl", "<ctrl>").replace("alt", "<alt>")
+            ptt_hk = user_cfg.hotkeys.push_to_talk.lower().replace("ctrl", "<ctrl>").replace("alt", "<alt>")
+            start_triggers(bridge.summon_sig.emit, hotkey, agent.ptt_press_signal.emit if voice else None, ptt_hk)
+        except Exception as exc:
+            print("Global triggers unavailable:", exc, file=sys.stderr)
+        glow.summon()
         sys.exit(app.exec())
     cfg = load_config(a.config or default_config_path())
     agent_path = a.agent_config or default_agent_config_path()

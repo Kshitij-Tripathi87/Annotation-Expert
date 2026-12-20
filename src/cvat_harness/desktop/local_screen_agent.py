@@ -1,0 +1,442 @@
+"""Zero-credential, on-machine screen perception and voice-response agent.
+
+Runs entirely on the workstation where it is installed:
+- No CVAT host URL, no CVAT PAT, no browser cookies, no cloud telemetry.
+- Screen capture stays strictly in memory (``mss``) with the HUD excluded from capture.
+- Optional VLM calls are restricted to loopback (``127.0.0.1`` / ``localhost`` / ``::1``)
+  unless the user explicitly enables ``privacy.allow_remote_vlm``.
+- Read-only screen inspection answers immediately via HUD + offline Windows SAPI5 TTS.
+- Any action, segmentation, tracking, or write request ALWAYS pauses at the Emerald
+  Confirmation Ring (``confirm`` state) until the human clicks ``✓ Confirm``.
+"""
+from __future__ import annotations
+
+import io
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import numpy as np
+from PIL import Image
+from PySide6.QtCore import QObject, Signal
+
+from ..agent.perception import OpenAICompatVLM
+from ..agent.tts import TtsEngine, build_local_tts
+from ..agent.wake_word import WakeWordListener
+from ..datasets.validators import inspect_and_normalize_thermal
+from .user_settings import UserSettings, save_user_settings
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+_READ_ONLY_KEYWORDS = (
+    "what is on",
+    "what's on",
+    "what am i looking at",
+    "look at the screen",
+    "look at my screen",
+    "describe",
+    "perceive",
+    "modality",
+    "check screen",
+    "read screen",
+    "summarize",
+    "what do you see",
+    "hello",
+    "hi ",
+    "status",
+)
+
+_ACTION_KEYWORDS = (
+    "segment",
+    "annotate",
+    "track",
+    "label",
+    "box",
+    "draw",
+    "write",
+    "delete",
+    "undo",
+    "approve",
+    "export",
+    "run ",
+    "click",
+    "save",
+    "edit",
+)
+
+
+def is_loopback_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+def classify_voice_intent(transcript: str) -> str:
+    """Classify local command into ``readonly_screen`` vs ``confirm_action`` (conservative default)."""
+    low = " " + (transcript or "").strip().lower() + " "
+    if any(k in low for k in _ACTION_KEYWORDS):
+        return "confirm_action"
+    if any(k in low for k in _READ_ONLY_KEYWORDS):
+        return "readonly_screen"
+    # Conservative enterprise rule: unknown or ambiguous commands require confirmation.
+    return "confirm_action"
+
+
+@dataclass(frozen=True)
+class ForegroundWindowInfo:
+    title: str
+    process_name: str
+    rect: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+
+def get_foreground_window_info() -> ForegroundWindowInfo:
+    """Read active Win32 foreground window title, process name, and rect (cookie-free)."""
+    if sys.platform != "win32":
+        return ForegroundWindowInfo(title="", process_name="")
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ForegroundWindowInfo(title="", process_name="")
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+        proc_name = ""
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            hproc = kernel32.OpenProcess(0x1000, False, pid.value)
+            if hproc:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(512)
+                    psize = wintypes.DWORD(512)
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(psize)):
+                        proc_name = pbuf.value.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                finally:
+                    kernel32.CloseHandle(hproc)
+        rect = wintypes.RECT()
+        bounds = (0, 0, 0, 0)
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            bounds = (int(rect.left), int(rect.top), int(rect.right - rect.left), int(rect.bottom - rect.top))
+        return ForegroundWindowInfo(title=title, process_name=proc_name, rect=bounds)
+    except Exception:
+        return ForegroundWindowInfo(title="", process_name="")
+
+
+def default_screen_grab_rgb() -> np.ndarray:
+    """Capture primary monitor directly into memory as an RGB ndarray (never written to disk)."""
+    import mss
+
+    with mss.mss() as sct:
+        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        shot = sct.grab(mon)
+        return np.array(Image.frombytes("RGB", shot.size, shot.rgb))
+
+
+def _encode_png(rgb: np.ndarray, *, max_dim: int = 1280) -> bytes:
+    img = Image.fromarray(rgb)
+    img.thumbnail((max_dim, max_dim))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class LocalScreenAgent(QObject):
+    """Coordinates GlowHud, optional classic drawer, PTT, Wake Call, screen capture, and local TTS."""
+
+    result_ready = Signal(str, str)       # title, spoken_reply
+    transcript_arrived = Signal(str)
+    error_arrived = Signal(str)
+    tts_finished = Signal()
+    wake_triggered = Signal(str)          # optional trailing command
+    level_changed = Signal(float)
+    ptt_press_signal = Signal()
+    ptt_release_signal = Signal()
+
+    def __init__(
+        self,
+        settings: UserSettings,
+        glow_hud: Any,
+        drawer_hud: Any | None = None,
+        *,
+        voice: Any | None = None,
+        tts: TtsEngine | None = None,
+        wake_listener: WakeWordListener | None = None,
+        screen_grabber: Callable[[], np.ndarray] = default_screen_grab_rgb,
+        window_reader: Callable[[], ForegroundWindowInfo] = get_foreground_window_info,
+        vlm_factory: Callable[[str, str], Any] | None = None,
+        persist_settings: bool = True,
+    ) -> None:
+        super().__init__()
+        self.settings = settings
+        self.glow_hud = glow_hud
+        self.drawer_hud = drawer_hud
+        self.voice = voice
+        self.tts: TtsEngine = tts or build_local_tts(
+            voice_name=settings.voice.tts_voice,
+            rate=settings.voice.tts_rate,
+            enabled=settings.voice.tts_enabled,
+        )
+        self.wake_listener = wake_listener
+        self.screen_grabber = screen_grabber
+        self.window_reader = window_reader
+        self._vlm_factory = vlm_factory or (lambda url, model: OpenAICompatVLM(url, model, timeout=25.0))
+        self._persist_settings = persist_settings
+        self._pending_action_command: str | None = None
+        self._last_screen_summary = ""
+        self._ptt_active = False
+
+        # Restore persisted position without snap-back.
+        self.glow_hud.set_saved_position(settings.window.pos_x, settings.window.pos_y)
+        self.glow_hud.corner = settings.window.corner
+        self.glow_hud.set_wake_enabled(settings.voice.wake_word_enabled)
+
+        # Wire thread-safe Qt signals.
+        self.result_ready.connect(self._on_result_ready)
+        self.transcript_arrived.connect(self.handle_transcript)
+        self.error_arrived.connect(self._on_error)
+        self.tts_finished.connect(self._on_tts_finished)
+        self.wake_triggered.connect(self._on_wake)
+        self.level_changed.connect(self.glow_hud.set_audio_level)
+        self.ptt_press_signal.connect(self.on_ptt_press)
+        self.ptt_release_signal.connect(self.on_ptt_release)
+
+        # Wire GlowHud controls.
+        self.glow_hud.speak_pressed.connect(self.on_ptt_press)
+        self.glow_hud.speak_released.connect(self.on_ptt_release)
+        self.glow_hud.confirm_clicked.connect(self.confirm_pending_action)
+        self.glow_hud.cancel_clicked.connect(self.cancel_active)
+        self.glow_hud.stop_clicked.connect(self.cancel_active)
+        self.glow_hud.wake_toggle_clicked.connect(self.toggle_wake_word)
+        self.glow_hud.position_changed.connect(self._on_position_changed)
+        if self.drawer_hud is not None:
+            self.glow_hud.expand_drawer_clicked.connect(self.drawer_hud.summon)
+            self.drawer_hud.position_changed.connect(self._on_position_changed)
+            self.drawer_hud.submitted.connect(self.handle_transcript)
+            if hasattr(self.drawer_hud, "perceive_clicked"):
+                self.drawer_hud.perceive_clicked.connect(lambda: self.handle_transcript("What is on my screen?"))
+
+        if self.voice is not None and hasattr(self.voice, "on_level"):
+            self.voice.on_level = self.level_changed.emit
+
+    def _on_position_changed(self, x: int, y: int, screen_name: str) -> None:
+        self.settings.window.anchor = "free"
+        self.settings.window.pos_x = int(x)
+        self.settings.window.pos_y = int(y)
+        self.settings.window.positions[screen_name] = [int(x), int(y)]
+        if self._persist_settings:
+            try:
+                save_user_settings(self.settings)
+            except Exception:
+                pass
+
+    def toggle_wake_word(self) -> None:
+        enabled = not self.settings.voice.wake_word_enabled
+        self.settings.voice.wake_word_enabled = enabled
+        self.glow_hud.set_wake_enabled(enabled)
+        if self.wake_listener is not None:
+            if enabled:
+                try:
+                    self.wake_listener.start()
+                except Exception as exc:
+                    self.settings.voice.wake_word_enabled = False
+                    self.glow_hud.set_wake_enabled(False)
+                    self.error_arrived.emit(f"Wake mic unavailable: {exc}")
+                    return
+            else:
+                self.wake_listener.stop()
+        if self._persist_settings:
+            try:
+                save_user_settings(self.settings)
+            except Exception:
+                pass
+
+    def _barge_in_stop(self) -> None:
+        self.tts.stop()
+        if self.wake_listener is not None:
+            self.wake_listener.pause()
+
+    def on_ptt_press(self) -> None:
+        if self._ptt_active:
+            return
+        self._barge_in_stop()
+        self._pending_action_command = None
+        if self.voice is None:
+            self.glow_hud.summon()
+            self.glow_hud.set_state(
+                "error",
+                title="Microphone off",
+                subtitle="Install local Whisper model or use drawer text input.",
+                meta="Local only",
+            )
+            return
+        try:
+            self.glow_hud.summon()
+            self.glow_hud.set_state("listening", subtitle="Listening… release when done.")
+            self.voice.start()
+            self._ptt_active = True
+        except Exception as exc:
+            self._ptt_active = False
+            self.error_arrived.emit(str(exc))
+
+    def on_ptt_release(self) -> None:
+        if not self._ptt_active:
+            return
+        self._ptt_active = False
+        self.glow_hud.set_state("running", title="Transcribing", subtitle="Local CPU speech…", step_index=1)
+        self.voice.stop_and_transcribe_async(
+            on_text=lambda text: self.transcript_arrived.emit(text),
+            on_error=lambda exc: self.error_arrived.emit(str(exc)),
+        )
+
+    def _on_wake(self, trailing_command: str) -> None:
+        self._barge_in_stop()
+        self.glow_hud.summon()
+        if trailing_command.strip():
+            self.handle_transcript(trailing_command.strip())
+        else:
+            self.glow_hud.set_state("listening", subtitle="Yes? I'm looking at your screen.")
+            self._speak("I'm listening.")
+
+    def _resolve_local_vlm(self) -> tuple[Any | None, str]:
+        url = (self.settings.local_agent.vlm_url or "").strip()
+        model = (self.settings.local_agent.vlm_model or "").strip()
+        if not url or not model:
+            return None, "unconfigured"
+        if not self.settings.privacy.allow_remote_vlm and not is_loopback_url(url):
+            return None, "blocked_non_loopback"
+        return self._vlm_factory(url, model), "configured"
+
+    def analyze_screen(self, prompt: str) -> tuple[str, str]:
+        """Capture current screen in memory, inspect window + modality + optional local VLM."""
+        win = self.window_reader()
+        rgb = self.screen_grabber()
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        info = inspect_and_normalize_thermal(rgb)
+        modality = "thermal or grayscale" if info.is_thermal_like else "color RGB"
+        contrast = round(info.p98 - info.p2, 1)
+        win_label = win.title or win.process_name or "active desktop"
+        is_cvat = "cvat" in win_label.lower()
+
+        vlm, vlm_status = self._resolve_local_vlm()
+        if vlm_status == "blocked_non_loopback":
+            reply = (
+                f"Blocked remote VLM URL by local privacy policy. On screen I see {win_label} "
+                f"at {w} by {h} pixels, {modality}."
+            )
+            return "Privacy gate", reply
+
+        if vlm is not None:
+            try:
+                png = _encode_png(info.normalized_u8 if info.needs_agc else rgb)
+                res = vlm.ask_json(
+                    png,
+                    f"User asks: {prompt}. Return ONLY JSON: "
+                    '{"summary": "<1-2 concise sentences describing what is on screen>", "task_hint": "<optional>"}.',
+                )
+                summary = str(res.get("summary") or "").strip()
+                if summary:
+                    self._last_screen_summary = summary
+                    return ("CVAT on screen" if is_cvat else "Screen analysis"), summary
+            except Exception:
+                pass
+
+        # Honest deterministic fallback when no local VLM endpoint is responding.
+        hint = "This looks like a CVAT session. " if is_cvat else ""
+        reply = (
+            f"{hint}I see {win_label}, {w} by {h} pixels, {modality} imagery, "
+            f"{info.bit_depth}-bit with contrast span {contrast}. "
+            "No local vision model server is running yet, so start LM Studio or Ollama on localhost for full visual descriptions."
+        )
+        self._last_screen_summary = reply
+        return ("CVAT detected" if is_cvat else "Screen perceived"), reply
+
+    def handle_transcript(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            self.glow_hud.set_state("idle", subtitle="No speech detected. Try again.")
+            if self.wake_listener is not None and self.settings.voice.wake_word_enabled:
+                self.wake_listener.resume()
+            return
+        intent = classify_voice_intent(cleaned)
+        if intent == "confirm_action":
+            self._pending_action_command = cleaned
+            self.glow_hud.summon()
+            self.glow_hud.set_state(
+                "confirm",
+                quote=cleaned,
+                subtitle="Approve to run local screen analysis for this request.",
+                meta="Supervised confirmation gate",
+                step_index=2,
+            )
+            self._speak(f"Please confirm: {cleaned}")
+            return
+        self._run_screen_analysis_async(cleaned)
+
+    def confirm_pending_action(self) -> None:
+        cmd = self._pending_action_command
+        self._pending_action_command = None
+        if not cmd:
+            self.glow_hud.set_state("idle")
+            return
+        self._run_screen_analysis_async(cmd)
+
+    def _run_screen_analysis_async(self, prompt: str) -> None:
+        self.glow_hud.summon()
+        self.glow_hud.set_state("running", title="Looking at screen", subtitle=prompt, step_index=1)
+
+        def _worker() -> None:
+            try:
+                title, reply = self.analyze_screen(prompt)
+                self.result_ready.emit(title, reply)
+            except Exception as exc:
+                self.error_arrived.emit(f"Screen inspection failed: {exc}")
+
+        threading.Thread(target=_worker, name="pvh-local-screen", daemon=True).start()
+
+    def _on_result_ready(self, title: str, reply: str) -> None:
+        if self.drawer_hud is not None:
+            self.drawer_hud.set_status(reply)
+        self.glow_hud.set_state("speaking", title=title, subtitle=reply, step_index=3)
+        self._speak(reply)
+
+    def _speak(self, text: str) -> None:
+        if not self.settings.voice.tts_enabled:
+            self.tts_finished.emit()
+            return
+        if self.wake_listener is not None:
+            self.wake_listener.pause()
+        self.tts.speak(text, on_done=self.tts_finished.emit)
+
+    def _on_tts_finished(self) -> None:
+        if self.glow_hud.state == "speaking":
+            self.glow_hud.set_state("idle", title="Project Vision", subtitle="Ready · voice or drawer", step_index=0)
+        if self.wake_listener is not None and self.settings.voice.wake_word_enabled:
+            self.wake_listener.resume()
+
+    def _on_error(self, message: str) -> None:
+        self.glow_hud.set_state("error", title="Needs attention", subtitle=message, meta="Local only")
+        if self.wake_listener is not None and self.settings.voice.wake_word_enabled:
+            self.wake_listener.resume()
+
+    def cancel_active(self) -> None:
+        self._pending_action_command = None
+        self._ptt_active = False
+        self.tts.stop()
+        if self.voice is not None and hasattr(self.voice, "cancel"):
+            self.voice.cancel()
+        self.glow_hud.set_state("idle", title="Project Vision", subtitle="Canceled · ready", step_index=0)
+        if self.wake_listener is not None and self.settings.voice.wake_word_enabled:
+            self.wake_listener.resume()

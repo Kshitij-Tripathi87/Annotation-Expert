@@ -38,14 +38,17 @@ def ensure_local_dirs() -> dict[str, Path]:
 
 @dataclass
 class WindowSettings:
-    anchor: str = "active_cvat_window"
-    corner: str = "top-right"
-    offset_x: int = -16
-    offset_y: int = 56
+    anchor: str = "free"
+    corner: str = "center"
+    hud_style: str = "glow_orb"  # glow_orb | classic_panel
+    pos_x: int | None = None
+    pos_y: int | None = None
+    offset_x: int = 0
+    offset_y: int = 0
     width: int = 380
     compact_when_idle: bool = True
     always_on_top: bool = True
-    opacity: float = 0.94
+    opacity: float = 0.96
     hide_to_tray_on_close: bool = True
     positions: dict[str, list[int]] = field(default_factory=dict)
 
@@ -59,6 +62,11 @@ class HotkeySettings:
 @dataclass
 class VoiceSettings:
     enabled: bool = True
+    wake_word_enabled: bool = False  # opt-in toggle for enterprise privacy
+    wake_phrase: str = "hey vision"
+    tts_enabled: bool = True
+    tts_voice: str = ""
+    tts_rate: int = 0
     language: str = "en"
     model: str = "base.en"
     device: str = "cpu"
@@ -82,7 +90,15 @@ class OverlaySettings:
 @dataclass
 class PrivacySettings:
     local_audio_only: bool = True
+    allow_remote_vlm: bool = False
     diagnostic_logs: bool = False
+
+
+@dataclass
+class LocalAgentSettings:
+    vlm_url: str = "http://127.0.0.1:1234/v1"
+    vlm_model: str = ""
+    exclude_hud_from_capture: bool = True
 
 
 @dataclass
@@ -99,6 +115,7 @@ class UserSettings:
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     overlay: OverlaySettings = field(default_factory=OverlaySettings)
     privacy: PrivacySettings = field(default_factory=PrivacySettings)
+    local_agent: LocalAgentSettings = field(default_factory=LocalAgentSettings)
 
     def to_toml(self) -> str:
         def fmt(val: Any) -> str:
@@ -117,6 +134,8 @@ class UserSettings:
             lines.append(f"[{section}]")
             nested: dict[str, Any] = {}
             for key, val in values.items():
+                if val is None:
+                    continue
                 if isinstance(val, dict):
                     nested[key] = val
                 else:
@@ -146,6 +165,7 @@ class UserSettings:
             voice=_load(VoiceSettings, "voice"),
             overlay=_load(OverlaySettings, "overlay"),
             privacy=_load(PrivacySettings, "privacy"),
+            local_agent=_load(LocalAgentSettings, "local_agent"),
         )
 
 
