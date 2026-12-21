@@ -47,6 +47,11 @@ Notes:
 - `PVH_QUEUE_BACKEND=memory` keeps run requests durable in SQLite but does not execute
   inference jobs. Wire `PVH_QUEUE_BACKEND=redis`/`sqs`, S3/RDS and a worker from the
   production blueprint for real jobs.
+- If resource creation fails with `The security token included in the request is invalid`
+  while your caller credentials work for direct API calls (seen with temporary `aws login`
+  sessions), create a temporary CloudFormation service role trusted by
+  `cloudformation.amazonaws.com`, grant it the stack permissions, and pass `--role-arn` to
+  `aws cloudformation deploy`/`delete-stack`. Delete that role only after the stack is gone.
 
 ## Verify
 
