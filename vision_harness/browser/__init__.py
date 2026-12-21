@@ -13,8 +13,10 @@ from .session import (
     BrowserObservation,
     BrowserSession,
     BrowserTab,
+    BrowserError,
     InMemoryBrowserSession,
 )
+from .playwright_backend import PlaywrightBrowserBackend, PlaywrightBrowserSession
 from .tools import BrowserToolset
 
 __all__ = [
@@ -25,6 +27,9 @@ __all__ = [
     "BrowserObservation",
     "BrowserSession",
     "BrowserTab",
+    "BrowserError",
     "BrowserToolset",
     "InMemoryBrowserSession",
+    "PlaywrightBrowserBackend",
+    "PlaywrightBrowserSession",
 ]

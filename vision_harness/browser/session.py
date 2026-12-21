@@ -26,6 +26,9 @@ class BrowserConfig:
     allowed_origins: tuple[str, ...] = ()
     start_url: str | None = None
     profile_name: str | None = None
+    channel: str | None = None
+    user_data_dir: str | None = None
+    evidence_dir: str | None = None
 
     def origin_allowed(self, url: str) -> bool:
         if not self.allowed_origins:
