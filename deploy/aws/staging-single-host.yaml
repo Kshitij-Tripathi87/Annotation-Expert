@@ -12,8 +12,9 @@ Parameters:
     Type: AWS::EC2::Subnet::Id
     Description: Public subnet with route to an internet gateway (needed to install packages).
   AmiId:
-    Type: AWS::EC2::Image::Id
+    Type: String
     Default: ami-01545e17d67f713fd
+    AllowedPattern: '^ami-[0-9a-f]{8,17}$'
     Description: Ubuntu 24.04 x86_64 AMI in ap-south-1 (override for other regions).
   InstanceType:
     Type: String
