@@ -13,6 +13,7 @@ from .converters import (
     load_anti_uav_sequence,
     load_coco_slice,
     load_cvat_xml_1_1,
+    load_dut_parquet_slice,
     load_voc_slice,
     load_yolo_slice,
 )
@@ -53,6 +54,7 @@ __all__ = [
     "load_anti_uav_sequence",
     "load_coco_slice",
     "load_cvat_xml_1_1",
+    "load_dut_parquet_slice",
     "load_voc_slice",
     "load_yolo_slice",
     "validate_3d_archive_sidecars",

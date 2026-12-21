@@ -1,6 +1,8 @@
 """Tests for defense multi-sensor dataset catalog, CVAT converters, and safety validators."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import math
 import zipfile
@@ -26,6 +28,7 @@ from cvat_harness.datasets import (
     load_anti_uav_sequence,
     load_coco_slice,
     load_cvat_xml_1_1,
+    load_dut_parquet_slice,
     load_voc_slice,
     load_yolo_slice,
     validate_3d_archive_sidecars,
@@ -233,3 +236,87 @@ def test_coco_obb_voc_yolo_anti_uav_cvat_xml_tsv_and_manifests(tmp_path: Path):
         zf.writestr("task_1/data/0001.png", img.read_bytes())
     summary = validate_cvat_backup_zip(bzip)
     assert summary == {"kind": "project", "name": "tier1-smoke", "task_count": 1, "lightweight": False}
+
+
+def _jpeg_bytes(rgb_value: int = 120, w: int = 100, h: int = 80) -> bytes:
+    arr = np.full((h, w, 3), rgb_value, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _write_dut_shard(path: Path, rows: list[dict]) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image_type = pa.struct([("bytes", pa.binary()), ("path", pa.string())])
+    table = pa.table(
+        {
+            "image_id": [r["image_id"] for r in rows],
+            "image": pa.array(
+                [{"bytes": r["bytes"], "path": r.get("path", f"{r['image_id']}.jpg")} for r in rows],
+                type=image_type,
+            ),
+            "width": [r.get("width", 100) for r in rows],
+            "height": [r.get("height", 80) for r in rows],
+            "objects": [r["objects"] for r in rows],
+        }
+    )
+    pq.write_table(table, path)
+
+
+def test_dut_parquet_loader_materializes_frames_boxes_and_keeps_splits_apart(tmp_path: Path):
+    pytest.importorskip("pyarrow")
+    val_bytes = _jpeg_bytes(120)
+    test_bytes = _jpeg_bytes(200)
+    shard_rows = [
+        {
+            "image_id": "00001",
+            "bytes": val_bytes,
+            "objects": repr({"bbox": [[10.0, 12.0, 50.0, 40.0], [90.0, 70.0, 130.0, 90.0]], "category": [0, 0]}),
+        },
+        {
+            "image_id": "00002",
+            "bytes": _jpeg_bytes(60),
+            "objects": repr({"bbox": [[5.0, 5.0, 25.0, 25.0]], "category": [7]}),
+        },
+        {"image_id": "00003", "bytes": _jpeg_bytes(30), "objects": ""},
+    ]
+    val_shard = tmp_path / "detection-parquet" / "val" / "val-00000.parquet"
+    _write_dut_shard(val_shard, shard_rows)
+
+    loaded = load_dut_parquet_slice(val_shard, max_frames=10)
+    assert [f.index for f in loaded.frames] == [0, 1, 2]
+    assert loaded.frames[0].width == 100 and loaded.frames[0].height == 80
+    assert loaded.frames[0].sha256 == hashlib.sha256(val_bytes).hexdigest()
+    # Box 2 extends past the right/bottom edge and must be clipped to frame bounds.
+    assert [a.points for a in loaded.frames[0].annotations] == [[10.0, 12.0, 50.0, 40.0], [90.0, 70.0, 100.0, 80.0]]
+    assert all(a.label == "drone" for a in loaded.frames[0].annotations)
+    # Unknown category id falls back to class_<id>; empty objects row stays annotation-free.
+    assert loaded.frames[1].annotations[0].label == "class_7"
+    assert loaded.frames[2].annotations == []
+    assert loaded.labels == ["drone", "class_7"]
+    assert loaded.task_kind == TaskKind.IMAGE_2D
+
+    parsed = load_cvat_xml_1_1(export_cvat_xml_1_1(loaded))
+    assert len(parsed["images"]) == 3
+    assert len(parsed["images"][0]["shapes"]) == 2
+
+    # max_frames bounds the result and re-runs are idempotent.
+    capped = load_dut_parquet_slice(val_shard, max_frames=1)
+    assert len(capped.frames) == 1
+    again = load_dut_parquet_slice(val_shard, max_frames=10)
+    assert [f.sha256 for f in again.frames] == [f.sha256 for f in loaded.frames]
+
+    # val and test reuse image IDs: loading the parent directory must not overwrite frames.
+    _write_dut_shard(
+        tmp_path / "detection-parquet" / "test" / "test-00000.parquet",
+        [{"image_id": "00001", "bytes": test_bytes, "objects": repr({"bbox": [[1.0, 1.0, 20.0, 20.0]], "category": [0]})}],
+    )
+    both = load_dut_parquet_slice(tmp_path / "detection-parquet", max_frames=10)
+    by_sha = {f.sha256 for f in both.frames}
+    assert hashlib.sha256(test_bytes).hexdigest() in by_sha
+    assert hashlib.sha256(val_bytes).hexdigest() in by_sha
+    assert len({f.path for f in both.frames}) == len(both.frames)
+    assert (tmp_path / "detection-parquet" / "val" / "frames" / "00001.jpg").read_bytes() == val_bytes
+    assert (tmp_path / "detection-parquet" / "test" / "frames" / "00001.jpg").read_bytes() == test_bytes

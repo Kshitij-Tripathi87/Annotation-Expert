@@ -1,12 +1,14 @@
 """Multi-format defense-tech dataset converters targeting CVAT canonical structures.
 
 Supports bounded ingestion from COCO 1.0 (HBB + rotated OBB -> polygon), Pascal VOC XML,
-YOLO (.yaml/.txt), Anti-UAV sequences (gt.txt / IR_label.json), native CVAT XML 1.1
-round-trip (including polygons with holes), 2D contextual related_images zips,
-3D Option 2 archives (pcd + calibration sidecars), and Generic TSV 1.0 audio intervals.
+YOLO (.yaml/.txt), Anti-UAV sequences (gt.txt / IR_label.json), DUT Anti-UAV parquet shards
+(frames + xyxy boxes embedded), native CVAT XML 1.1 round-trip (including polygons with holes),
+2D contextual related_images zips, 3D Option 2 archives (pcd + calibration sidecars), and
+Generic TSV 1.0 audio intervals.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -343,6 +345,150 @@ def load_anti_uav_sequence(
             )
         )
     return DatasetSlice(dataset_id=dataset_id, task_kind=TaskKind.VIDEO, license_tier=license_tier, labels=["drone"], frames=frames)
+
+
+def _parse_dut_objects(raw: Any) -> tuple[list[list[float]], list[int]]:
+    """Parse DUT ``objects`` (Python-repr string or decoded struct) into xyxy boxes + category ids."""
+    if raw is None:
+        return [], []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return [], []
+        try:
+            raw = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            raise ValueError("DUT objects column is not a parseable bbox/category mapping") from None
+    if not isinstance(raw, dict):
+        return [], []
+    boxes: list[list[float]] = []
+    for item in raw.get("bbox") or []:
+        try:
+            coords = [float(v) for v in item]
+        except (TypeError, ValueError):
+            continue
+        if len(coords) >= 4:
+            boxes.append(coords[:4])
+    cats: list[int] = []
+    for item in raw.get("category") or []:
+        try:
+            cats.append(int(item))
+        except (TypeError, ValueError):
+            cats.append(0)
+    return boxes, cats
+
+
+def _dut_payload(image: Any, shard: Path) -> tuple[bytes | None, str]:
+    """Return embedded frame bytes, falling back to an ``image.path`` relative to the shard."""
+    payload: Any = None
+    rel = ""
+    if isinstance(image, dict):
+        payload = image.get("bytes")
+        rel = str(image.get("path") or "")
+    if isinstance(payload, (bytes, bytearray)) and payload:
+        return bytes(payload), rel
+    if rel:
+        candidate = Path(rel)
+        if not candidate.is_absolute():
+            candidate = shard.parent / rel
+        if candidate.is_file():
+            return candidate.read_bytes(), rel
+    return None, rel
+
+
+def _sniff_image_ext(payload: bytes) -> str:
+    try:
+        with Image.open(io.BytesIO(payload)) as img:
+            fmt = (img.format or "").upper()
+    except Exception:
+        fmt = ""
+    return {"PNG": ".png", "JPEG": ".jpg", "JPG": ".jpg", "BMP": ".bmp", "TIFF": ".tif", "WEBP": ".webp"}.get(fmt, ".jpg")
+
+
+def load_dut_parquet_slice(
+    source: str | Path,
+    *,
+    dataset_id: str = "dut_anti_uav",
+    max_frames: int = 50,
+    license_tier: LicenseTier = LicenseTier.PERMISSIVE_COMMERCIAL,
+    frames_dir: str | Path | None = None,
+    label_map: dict[int, str] | None = None,
+    shard_glob: str = "**/*.parquet",
+) -> DatasetSlice:
+    """Load DUT Anti-UAV HuggingFace detection parquet shards (frames + xyxy boxes embedded).
+
+    Rows carry the JPEG/PNG payload in ``image.bytes`` (``image.path`` is a fallback) and
+    ``objects`` as a Python-repr string like ``{'bbox': [[x1,y1,x2,y2]], 'category': [0]}``.
+    Frames are materialized to disk because the canonical ``DatasetFrame`` is path-backed;
+    the default ``<shard dir>/frames`` keeps val/test apart because both reuse image IDs.
+    Requires the optional ``pyarrow`` dependency (``pip install "cvat-harness[parquet]"``).
+    """
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        raise ImportError(
+            'DUT parquet loading requires pyarrow: pip install "cvat-harness[parquet]"'
+        ) from None
+
+    base = Path(source)
+    if base.is_file():
+        shards = [base]
+    elif base.is_dir():
+        shards = sorted(p for p in base.glob(shard_glob) if p.is_file())
+    else:
+        raise FileNotFoundError(f"Parquet source not found: {base}")
+    if not shards:
+        raise FileNotFoundError(f"No parquet shards found under {base}")
+
+    mapping = {int(k): str(v) for k, v in (label_map or {0: "drone"}).items()}
+    frames: list[DatasetFrame] = []
+    labels_seen: list[str] = []
+
+    for shard in shards:
+        if len(frames) >= max_frames:
+            break
+        out_dir = Path(frames_dir) if frames_dir is not None else shard.parent / "frames"
+        table = pq.read_table(shard, columns=["image_id", "image", "width", "height", "objects"])
+        rows = sorted(table.to_pylist(), key=lambda r: str(r.get("image_id", "")))
+        for row in rows:
+            if len(frames) >= max_frames:
+                break
+            payload, _rel = _dut_payload(row.get("image"), shard)
+            if payload is None:
+                continue
+            stem = str(row.get("image_id") or f"frame_{len(frames):05d}").strip() or f"frame_{len(frames):05d}"
+            fpath = out_dir / f"{stem}{_sniff_image_ext(payload)}"
+            fpath.parent.mkdir(parents=True, exist_ok=True)
+            if not fpath.is_file() or fpath.stat().st_size != len(payload):
+                fpath.write_bytes(payload)
+            w, h, mod, bits, agc = _probe_image(fpath)
+            f_anns: list[DatasetAnnotation] = []
+            boxes, cats = _parse_dut_objects(row.get("objects"))
+            for idx, (x1, y1, x2, y2) in enumerate(boxes):
+                cid = cats[idx] if idx < len(cats) else 0
+                label = mapping.get(cid, f"class_{cid}")
+                box = _clip_xyxy(x1, y1, x2, y2, w, h)
+                if box is None:
+                    continue
+                if label not in labels_seen:
+                    labels_seen.append(label)
+                f_anns.append(DatasetAnnotation(label=label, shape_type="rectangle", points=box))
+            frames.append(
+                DatasetFrame(
+                    index=len(frames),
+                    path=fpath,
+                    width=w,
+                    height=h,
+                    sha256=hashlib.sha256(payload).hexdigest(),
+                    annotations=f_anns,
+                    modality_hint=mod,
+                    source_bit_depth=bits,
+                    needs_agc=agc,
+                )
+            )
+    if not labels_seen:
+        labels_seen = list(dict.fromkeys(mapping.values()))
+    return DatasetSlice(dataset_id=dataset_id, task_kind=TaskKind.IMAGE_2D, license_tier=license_tier, labels=labels_seen, frames=frames)
 
 
 def export_cvat_xml_1_1(slice_data: DatasetSlice, *, task_name: str | None = None) -> str:
