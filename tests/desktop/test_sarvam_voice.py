@@ -132,7 +132,7 @@ def test_local_screen_agent_uses_sarvam_chat_brain_when_selected():
         window_reader=lambda: ForegroundWindowInfo(title="CVAT HIT-UAV", process_name="msedge.exe"),
         persist_settings=False,
     )
-    assert gh._source_label == "SARVAM"
+    assert gh._source_label == "WATCH · SARVAM"
     title, reply = agent.analyze_screen("What am I looking at?")
     assert title == "CVAT · Sarvam"
     assert "thermal frame" in reply

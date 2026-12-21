@@ -17,6 +17,26 @@ CVAT_JOB_RE = re.compile(r"/tasks/(\d+)/jobs/(\d+)(?:[/?#]|$)")
 CVAT_TASK_RE = re.compile(r"/tasks/(\d+)(?:[/?#]|$)")
 _FRAME_QUERY_RE = re.compile(r"(?:^|[?&])frame=(\d+)")
 
+BROWSER_PROCESSES = frozenset({
+    "msedge.exe",
+    "chrome.exe",
+    "brave.exe",
+    "firefox.exe",
+    "vivaldi.exe",
+    "opera.exe",
+    "arc.exe",
+    "zen.exe",
+})
+
+_ADDR_BAR_HINTS = (
+    "address and search bar",
+    "search with",
+    "enter address",
+    "location",
+    "address bar",
+    "url bar",
+)
+
 
 @dataclass(frozen=True)
 class BrowserWindowInfo:
@@ -37,6 +57,66 @@ class CvatBrowserContext:
     job_id: Optional[int]
     frame: int = 0
     process_name: str = ""
+    hwnd: int = 0
+
+
+def format_cvat_context(ctx: CvatBrowserContext) -> str:
+    """Compact human-readable label for HUD and VLM grounding."""
+    browser = (ctx.process_name or "browser").replace(".exe", "").title()
+    parts = [browser]
+    if ctx.task_id is not None:
+        parts.append(f"Task {ctx.task_id}")
+    if ctx.job_id is not None:
+        parts.append(f"Job {ctx.job_id}")
+    if ctx.task_id is not None or ctx.job_id is not None:
+        parts.append(f"Frame {ctx.frame}")
+    if ctx.origin:
+        parts.append(ctx.origin)
+    return " · ".join(parts)
+
+
+def read_browser_address_bar_url(hwnd: int) -> str:
+    """Read visible address-bar URL from a Chromium or Gecko browser window via UIA.
+
+    Strictly read-only and cookie-free. Returns ``""`` if unavailable.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return ""
+    try:
+        import uiautomation as auto
+
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(int(hwnd))
+            if root is None:
+                return ""
+            stack = [(root, 0)]
+            fallback_url = ""
+            while stack:
+                node, depth = stack.pop(0)
+                if depth > 9:
+                    continue
+                try:
+                    ctype = node.ControlTypeName
+                    if ctype == "EditControl":
+                        name_low = (node.Name or "").strip().lower()
+                        vp = node.GetValuePattern()
+                        val = (vp.Value if vp is not None else "") or ""
+                        val = val.strip()
+                        if val and any(h in name_low for h in _ADDR_BAR_HINTS):
+                            return val
+                        if not fallback_url and val and (
+                            val.startswith(("http://", "https://"))
+                            or "cvat" in val.lower()
+                            or "/tasks/" in val.lower()
+                        ):
+                            fallback_url = val
+                    for ch in node.GetChildren()[:32]:
+                        stack.append((ch, depth + 1))
+                except Exception:
+                    continue
+            return fallback_url
+    except Exception:
+        return ""
 
 
 def parse_cvat_url(url: str) -> tuple[str, Optional[int], Optional[int], int]:
@@ -45,7 +125,12 @@ def parse_cvat_url(url: str) -> tuple[str, Optional[int], Optional[int], int]:
     if not raw:
         return "", None, None, 0
     if "://" not in raw:
-        raw = "https://" + raw
+        # Chromium hides "http://" for loopback/local addresses in the visible URL bar.
+        host_part = raw.split("/", 1)[0].split(":", 1)[0].lower()
+        if raw.startswith("[::1]") or host_part in {"127.0.0.1", "localhost", "::1"}:
+            raw = "http://" + raw
+        else:
+            raw = "https://" + raw
     parsed = urlparse(raw)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return "", None, None, 0
@@ -107,19 +192,21 @@ def _default_win32_enum() -> list[BrowserWindowInfo]:
         user32.GetWindowTextW(hwnd, title_buf, length + 1)
         title = title_buf.value.strip()
         proc = _proc_name(hwnd)
-        if proc not in {"msedge.exe", "chrome.exe", "brave.exe"}:
-            return True
-        if "cvat" not in title.lower():
+        if proc not in BROWSER_PROCESSES:
             return True
         rect = wintypes.RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return True
+        url = read_browser_address_bar_url(int(hwnd))
+        origin, task_id, job_id, _frame = parse_cvat_url(url)
+        if "cvat" not in title.lower() and task_id is None and "cvat" not in origin.lower():
             return True
         results.append(
             BrowserWindowInfo(
                 hwnd=int(hwnd),
                 process_name=proc,
                 title=title,
-                url="",
+                url=url,
                 rect=(int(rect.left), int(rect.top), int(rect.right - rect.left), int(rect.bottom - rect.top)),
             )
         )
@@ -149,6 +236,7 @@ def enum_cvat_browser_windows(
                 job_id=job_id,
                 frame=frame,
                 process_name=win.process_name,
+                hwnd=win.hwnd,
             )
         )
     return contexts

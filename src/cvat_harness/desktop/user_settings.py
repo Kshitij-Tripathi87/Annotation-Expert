@@ -106,6 +106,7 @@ class PrivacySettings:
 
 @dataclass
 class LocalAgentSettings:
+    mode: str = "observe_only"  # observe_only | assist_overlay | supervised_act
     vlm_url: str = "http://127.0.0.1:1234/v1"
     vlm_model: str = ""
     exclude_hud_from_capture: bool = True

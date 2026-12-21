@@ -242,12 +242,15 @@ class LocalScreenAgent(QObject):
         self._ptt_active = False
 
         # Restore persisted position without snap-back.
+        self.mode = str(getattr(settings.local_agent, "mode", "observe_only") or "observe_only").strip().lower()
+        if self.mode not in {"observe_only", "assist_overlay", "supervised_act"}:
+            self.mode = "observe_only"
         self.glow_hud.set_saved_position(settings.window.pos_x, settings.window.pos_y)
         self.glow_hud.corner = settings.window.corner
         cloud_voice_ok = bool(getattr(settings.privacy, "allow_cloud_voice", False))
-        self.glow_hud._source_label = (
-            "SARVAM" if (settings.voice.provider == "sarvam" and cloud_voice_ok) else "LOCAL"
-        )
+        voice_tag = "SARVAM" if (settings.voice.provider == "sarvam" and cloud_voice_ok) else "LOCAL"
+        mode_tag = {"observe_only": "WATCH", "assist_overlay": "OVERLAY", "supervised_act": "SUPERVISED"}[self.mode]
+        self.glow_hud._source_label = f"{mode_tag} · {voice_tag}"
         self.glow_hud.set_wake_enabled(settings.voice.wake_word_enabled)
 
         # Wire thread-safe Qt signals.
@@ -489,6 +492,14 @@ class LocalScreenAgent(QObject):
                 self.overlay.clear()
             self._on_result_ready("Overlay cleared", "Done — cleared those off your screen.")
             return
+        if self.mode == "observe_only" and intent == "confirm_action":
+            msg = (
+                "I'm in watch-and-talk mode right now, so I can look at the screen and answer questions, "
+                "not click, type, overlay, or change anything."
+            )
+            self.glow_hud.summon()
+            self._on_result_ready("Watch & Talk only", msg)
+            return
         if intent == "confirm_action":
             challenge = self._issue_local_challenge(cleaned)
             self._pending_action_command = cleaned
@@ -541,7 +552,8 @@ class LocalScreenAgent(QObject):
                 trace = self.local_supervisor.run_goal(
                     goal,
                     max_steps=6,
-                    auto_execute_reversible=True,
+                    mode=self.mode,
+                    auto_execute_reversible=(self.mode == "supervised_act"),
                     confirmed_pending=confirmed_pending,
                     on_step=_on_step,
                 )
@@ -585,6 +597,16 @@ class LocalScreenAgent(QObject):
     ) -> None:
         challenge = self._pending_challenge
         cmd = self._pending_action_command
+        if self.mode == "observe_only":
+            self._pending_action_command = None
+            self._pending_challenge = None
+            self._pending_supervisor_action = None
+            self._pending_supervisor_goal = None
+            self._on_result_ready(
+                "Watch & Talk only",
+                "I'm in watch-and-talk mode right now — no actions or overlays can run.",
+            )
+            return
         if challenge is None or not cmd or self.glow_hud.state != "confirm":
             self._pending_action_command = None
             self._pending_challenge = None

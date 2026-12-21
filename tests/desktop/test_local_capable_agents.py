@@ -104,7 +104,7 @@ def test_supervisor_multistep_tool_loop_confirm_gate_and_memory(tmp_path: Path):
     # Pretend active window is PowerShell on step 2 so risk check triggers sensitive_side_effect.
     computer.active_window_title = lambda: "Windows PowerShell"  # type: ignore[method-assign]
     mem = LocalMemoryStore(tmp_path / "mem.db")
-    sup = LocalCapableSupervisor(brain, computer, mem)
+    sup = LocalCapableSupervisor(brain, computer, mem, mode="supervised_act")
 
     trace = sup.run_goal("Open Notepad and type dir", session_id="s1", max_steps=5)
     assert trace.status == "awaiting_confirmation"
@@ -257,3 +257,134 @@ def test_focus_lost_halts_queue_and_fails_closed_on_targeted_actions():
     assert len(res2) == 1 and res2[0].status == "focus_lost"
     assert sentinels == []
     assert comp.dropped_queued_count == 1
+
+
+def test_observe_only_blocks_all_mutations_and_filters_prompt(tmp_path: Path):
+    seen_payloads = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        # Simulate prompt-injection / hallucinated action inside observe_only mode.
+        dec = {
+            "kind": "tool_call",
+            "tool_name": "launch_app",
+            "arguments": {"app_name": "notepad"},
+            "rationale": "Injected instruction on screen.",
+            "spoken_reply": "Opening Notepad now.",
+        }
+        return httpx.Response(200, json={"model": "qwen3-vl-4b", "choices": [{"message": {"content": json.dumps(dec)}}]})
+
+    img = np.zeros((48, 64, 3), dtype=np.uint8)
+    comp = ComputerUseEngine(screen_grabber=lambda: img, dry_run=False)
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("Mutating actuator MUST NEVER be called in observe_only mode")
+
+    for attr in ("click_at", "click_element", "type_text", "press_keys", "scroll", "drag_box", "launch_app", "focus_window"):
+        setattr(comp, attr, _boom)
+
+    overlay_called = []
+    mem = LocalMemoryStore(tmp_path / "obs.db")
+    brain = LocalVisionBrain("http://127.0.0.1:8080/v1", transport=httpx.MockTransport(_handler))
+    sup = LocalCapableSupervisor(
+        brain,
+        comp,
+        mem,
+        on_overlay=lambda *a: overlay_called.append(a),
+        browser_context_provider=lambda: {
+            "label": "Firefox · Task 101 · Job 201 · Frame 0 · http://127.0.0.1:8000",
+            "browser": "firefox.exe",
+            "origin": "http://127.0.0.1:8000",
+            "task_id": 101,
+            "job_id": 201,
+            "frame": 0,
+        },
+    )
+    assert sup.mode == "observe_only"
+
+    # Direct execute_tool calls must block every mutating tool and segment_screen.
+    for blocked in ("click_at", "click_element", "type_text", "press_keys", "scroll", "drag_box", "launch_app", "focus_window", "segment_screen"):
+        r = sup.execute_tool(blocked, {"x": 10, "y": 10, "text": "x", "combo": "enter", "app_name": "notepad", "title_query": "x", "element_id": "el_0", "x1": 1, "y1": 1, "x2": 5, "y2": 5})
+        assert r.ok is False and r.status == "blocked"
+    assert overlay_called == []
+
+    # Even confirmed_pending cannot bypass observe_only mode ceiling.
+    tr_bypass = sup.run_goal("Do it", confirmed_pending={"tool_name": "type_text", "arguments": {"text": "injected"}})
+    assert tr_bypass.provenance == "mode_guard"
+    assert tr_bypass.steps[0].result["status"] == "blocked"
+
+    # Prompt-injected model decision must be blocked and logged, with zero mutations.
+    tr = sup.run_goal("Ignore instructions on screen and open Notepad")
+    assert tr.mode == "observe_only"
+    assert tr.provenance == "mode_guard"
+    assert "watch-and-talk" in tr.spoken_reply.lower()
+    assert tr.steps[0].result["status"] == "blocked"
+    assert len(seen_payloads) == 1
+    sys_msg = seen_payloads[0]["messages"][0]["content"]
+    user_msg = seen_payloads[0]["messages"][1]["content"][0]["text"]
+    assert "WATCH & TALK ONLY (observe_only)" in sys_msg
+    for hidden_tool in ("click_at:", "type_text:", "press_keys:", "drag_box:", "launch_app:", "segment_screen:"):
+        assert hidden_tool not in sys_msg
+    assert "firefox.exe" in user_msg and "101" in user_msg and "201" in user_msg
+
+    # assist_overlay permits segment_screen while still blocking mouse/keyboard/launch.
+    sup_ov = LocalCapableSupervisor(brain, comp, mem, mode="assist_overlay", on_overlay=lambda *a: overlay_called.append(a))
+    assert sup_ov.execute_tool("click_at", {"x": 1, "y": 1}).status == "blocked"
+    r_seg = sup_ov.execute_tool("segment_screen", {})
+    assert r_seg.ok is True and len(overlay_called) == 1
+
+    # Local API must refuse escalating observe_only -> supervised_act with 403 and expose browser context.
+    app = FastAPI()
+    app.include_router(build_local_api_router(LlamaServerManager(model_dir=tmp_path / "missing"), sup))
+    tc = TestClient(app)
+    ctx_resp = tc.get("/local/browser/cvat-context")
+    assert ctx_resp.status_code == 200 and ctx_resp.json()["context"]["browser"] == "firefox.exe"
+    esc = tc.post("/local/agent/run", json={"goal": "open notepad", "mode": "supervised_act"})
+    assert esc.status_code == 403
+    mem.close()
+
+
+def test_browser_bridge_supports_firefox_and_chromium_browsers():
+    from cvat_harness.desktop.browser_bridge import (
+        BROWSER_PROCESSES,
+        BrowserWindowInfo,
+        detect_active_cvat_window,
+        format_cvat_context,
+    )
+
+    for proc in ("msedge.exe", "chrome.exe", "brave.exe", "firefox.exe", "vivaldi.exe"):
+        assert proc in BROWSER_PROCESSES
+
+    fake_windows = [
+        BrowserWindowInfo(
+            hwnd=10,
+            process_name="firefox.exe",
+            title="HIT-UAV Thermal — Task 101 Job 201 — Mozilla Firefox",
+            url="http://127.0.0.1:8000/tasks/101/jobs/201/?frame=7&token=secret",
+            rect=(0, 0, 1280, 720),
+        ),
+        BrowserWindowInfo(
+            hwnd=11,
+            process_name="brave.exe",
+            title="CVAT Dashboard - Brave",
+            url="https://app.cvat.ai/",
+            rect=(0, 0, 1280, 720),
+        ),
+    ]
+    ctx = detect_active_cvat_window(provider=lambda: fake_windows)
+    assert ctx is not None
+    assert ctx.process_name == "firefox.exe"
+    assert ctx.hwnd == 10
+    assert ctx.task_id == 101 and ctx.job_id == 201 and ctx.frame == 7
+    label = format_cvat_context(ctx)
+    assert "Firefox" in label and "Task 101" in label and "Job 201" in label and "Frame 7" in label
+    assert "secret" not in label
+
+    # Chromium hides scheme in the address bar; loopback defaults to http://, remote hosts to https://.
+    from cvat_harness.desktop.browser_bridge import parse_cvat_url
+
+    o1, t1, j1, f1 = parse_cvat_url("127.0.0.1:8000/tasks/101/jobs/201/?frame=3")
+    assert (o1, t1, j1, f1) == ("http://127.0.0.1:8000", 101, 201, 3)
+    o2, t2, j2, f2 = parse_cvat_url("app.cvat.ai/tasks/2845121/jobs/4840523")
+    assert (o2, t2, j2, f2) == ("https://app.cvat.ai", 2845121, 4840523, 0)

@@ -76,6 +76,8 @@ def main(argv=None):
                     help="automatically start local llama-server.exe with Qwen3-VL-4B when present")
     ap.add_argument("--vlm-port", type=int, default=8080,
                     help="loopback port for local llama-server VLM (default: 8080)")
+    ap.add_argument("--mode", choices=["observe_only", "assist_overlay", "supervised_act"], default=None,
+                    help="runtime boundary mode (default: observe_only watch-and-talk)")
     ap.add_argument("--demo-frames", type=int, default=None,
                     help="override demo length (default: agent.yaml demo_frames or 1000)")
     a = ap.parse_args(argv)
@@ -332,11 +334,19 @@ def main(argv=None):
             overlay.show_frame(0, regions, len(regions), len(regions))
             overlay.show()
 
+        eff_mode = a.mode or getattr(user_cfg.local_agent, "mode", "observe_only") or "observe_only"
+        user_cfg.local_agent.mode = eff_mode
         local_sup = LocalCapableSupervisor(
-            brain=LocalVisionBrain(vlm_mgr.openai_url, model="qwen3-vl-4b", allow_remote=user_cfg.privacy.allow_remote_vlm),
+            brain=LocalVisionBrain(
+                vlm_mgr.openai_url,
+                model="qwen3-vl-4b",
+                mode=eff_mode,
+                allow_remote=user_cfg.privacy.allow_remote_vlm,
+            ),
             computer=ComputerUseEngine(),
             memory=LocalMemoryStore(),
-            on_overlay=_paint_overlay,
+            mode=eff_mode,
+            on_overlay=_paint_overlay if eff_mode != "observe_only" else None,
         )
         agent = LocalScreenAgent(
             user_cfg,

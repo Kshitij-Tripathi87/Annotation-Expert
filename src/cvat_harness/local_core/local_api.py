@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .runtime_manager import LlamaServerManager
-from .supervisor import LocalCapableSupervisor
+from .supervisor import LocalCapableSupervisor, validate_mode
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
@@ -16,6 +16,7 @@ class LocalGoalRequest(BaseModel):
     goal: str = Field(min_length=1, max_length=1000)
     session_id: str = Field(default="local-default", min_length=1, max_length=128)
     max_steps: int = Field(default=6, ge=1, le=12)
+    mode: Optional[str] = None
     auto_execute_reversible: bool = True
     confirmed_pending: Optional[dict[str, Any]] = None
 
@@ -65,16 +66,28 @@ def build_local_api_router(
             ]
         }
 
+    @router.get("/browser/cvat-context")
+    def browser_cvat_context(request: Request):
+        _require_loopback(request)
+        return {"context": supervisor.browser_context_provider()}
+
     @router.post("/agent/run")
     def run_local_agent(req: LocalGoalRequest, request: Request):
         _require_loopback(request)
-        return supervisor.run_goal(
-            req.goal,
-            session_id=req.session_id,
-            max_steps=req.max_steps,
-            auto_execute_reversible=req.auto_execute_reversible,
-            confirmed_pending=req.confirmed_pending,
-        ).to_dict()
+        try:
+            eff_mode = validate_mode(req.mode) if req.mode is not None else supervisor.mode
+            return supervisor.run_goal(
+                req.goal,
+                session_id=req.session_id,
+                max_steps=req.max_steps,
+                mode=eff_mode,
+                auto_execute_reversible=req.auto_execute_reversible,
+                confirmed_pending=req.confirmed_pending,
+            ).to_dict()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.post("/agent/abort")
     def abort_local_agent(request: Request):

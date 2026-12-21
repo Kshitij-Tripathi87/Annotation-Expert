@@ -126,7 +126,14 @@ def test_local_screen_agent_privacy_readonly_confirm_and_barge_in():
     assert title_b == "Privacy gate"
     assert "Blocked remote VLM URL" in reply_b
 
-    # 3. Action command pauses at Emerald Confirmation Ring; cancel clears without running.
+    # 3. Default observe_only mode refuses action/overlay commands without opening confirm ring.
+    agent.handle_transcript("Segment visible vehicles on screen")
+    assert gh.state != "confirm"
+    assert any("watch-and-talk" in s.lower() for s in tts.spoken)
+
+    # 4. In assist_overlay mode, action command pauses at Emerald Confirmation Ring; cancel clears.
+    tts.spoken.clear()
+    agent.mode = "assist_overlay"
     agent.handle_transcript("Segment visible vehicles on screen")
     assert gh.state == "confirm"
     assert any("Please confirm" in s for s in tts.spoken)
