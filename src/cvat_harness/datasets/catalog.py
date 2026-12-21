@@ -213,7 +213,7 @@ DATASET_CATALOG: dict[str, DatasetSpec] = {
         labels=("drone",),
         recommended_min_area=8,
         source_url="https://huggingface.co/datasets/aegean-ai/dut-anti-uav",
-        notes="Direct HuggingFace tracking preview videos (video01..20.mp4) + Anti-UAV-Tracking-V0GT.zip (0.09 MB).",
+        notes="HuggingFace parquet shards with frames+boxes embedded: detection-parquet/{train,val,test}/*.parquet and tracking-parquet/video01..20.parquet (convert to CVAT frames on ingest); tracking-preview/*.mp4 are previews only, plus detection/*.zip and tracking/Anti-UAV-Tracking-V0.zip archives.",
     ),
     "thermal_drone_augmented": DatasetSpec(
         dataset_id="thermal_drone_augmented",
