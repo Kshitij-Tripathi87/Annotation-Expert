@@ -35,7 +35,7 @@ from cvat_harness.agent.sarvam_voice import SarvamConversationBrain
 from cvat_harness.agent.tts import SilentTts
 from cvat_harness.datasets.validators import LicensePolicyError, assert_license_allowed
 from cvat_harness.desktop.local_screen_agent import ForegroundWindowInfo, LocalScreenAgent
-from cvat_harness.desktop.user_settings import PrivacySettings, UserSettings, VoiceSettings
+from cvat_harness.desktop.user_settings import LocalAgentSettings, PrivacySettings, UserSettings, VoiceSettings
 from cvat_harness.server.app import create_hosted_app
 from cvat_harness.server.auth import Principal, TokenAuthenticator
 from cvat_harness.server.contracts import (
@@ -609,6 +609,9 @@ def test_desktop_dual_factor_ring_and_cloud_voice_block():
     settings = UserSettings(
         voice=VoiceSettings(provider="sarvam", sarvam_chat_enabled=True, tts_enabled=True),
         privacy=PrivacySettings(allow_cloud_voice=False),
+        # Confirmation-ring path requires a non-observe-only mode; observe_only
+        # refuses actions before the ring (see test_glow_hud_and_local_agent).
+        local_agent=LocalAgentSettings(mode="assist_overlay"),
     )
     agent = LocalScreenAgent(
         settings,
@@ -621,7 +624,8 @@ def test_desktop_dual_factor_ring_and_cloud_voice_block():
     )
 
     # Cloud voice brain must NOT be invoked when privacy.allow_cloud_voice is False.
-    assert gh._source_label == "LOCAL"
+    # HUD label is "<mode> · <voice source>"; cloud voice blocked => LOCAL.
+    assert gh._source_label == "OVERLAY · LOCAL"
     agent.analyze_screen("What is on screen?")
     assert calls == []
 

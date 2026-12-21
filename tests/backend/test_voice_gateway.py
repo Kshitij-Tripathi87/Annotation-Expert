@@ -98,12 +98,17 @@ def test_bulbul_gateway_returns_decoded_wav_without_writing_file(monkeypatch):
     wav = make_tts_wav()
 
     class FakeTTS:
-        def convert(self, *, text, language_code, model, speaker, speech_sample_rate, output_audio_codec):
+        def convert(self, *, text, language_code, model, speaker, pace, temperature, loudness,
+                    speech_sample_rate, enable_preprocessing, output_audio_codec):
             assert text == "Plan ready. Review the proposed boxes."
             assert language_code == "hi-IN"
             assert model == "bulbul:v4-flash"
             assert speaker == "speaker-hi"
-            assert speech_sample_rate == 22050
+            assert pace == 0.98
+            assert temperature == 0.75
+            assert loudness == 1.05
+            assert speech_sample_rate == 24000
+            assert enable_preprocessing is True
             assert output_audio_codec == "wav"
             return types.SimpleNamespace(audios=[base64.b64encode(wav).decode("ascii")])
 
