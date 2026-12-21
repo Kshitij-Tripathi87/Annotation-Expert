@@ -89,8 +89,13 @@ def segment_lidar_ground_and_cluster(
     rng_dist = np.hypot(xyz[:, 0], xyz[:, 1])
     in_roi = (rng_dist >= 2.0) & (rng_dist <= max_range_m) & (xyz[:, 2] >= -3.5) & (xyz[:, 2] <= 3.5)
 
-    # Fit dominant ground plane on lower-elevation points using deterministic RANSAC.
-    low_idx = np.flatnonzero(in_roi & (xyz[:, 2] < -0.7))
+    # Fit dominant ground plane on the lowest 30% elevation points (handles KITTI z~-1.7m and PandaSet z~-0.3m).
+    roi_idx = np.flatnonzero(in_roi)
+    if len(roi_idx) >= 30:
+        z_cut = float(np.percentile(xyz[roi_idx, 2], 30)) + 0.35
+        low_idx = roi_idx[xyz[roi_idx, 2] <= z_cut]
+    else:
+        low_idx = np.array([], dtype=np.int64)
     ground_mask = np.zeros(len(pts), dtype=bool)
     if len(low_idx) >= 30:
         rng = np.random.default_rng(seed)

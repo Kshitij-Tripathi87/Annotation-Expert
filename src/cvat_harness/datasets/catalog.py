@@ -284,6 +284,20 @@ DATASET_CATALOG: dict[str, DatasetSpec] = {
         source_url="https://github.com/RSIA-LIESMARS-WHU/HRSID",
         notes="High-resolution SAR ship detection & instance segmentation; verify license before commercial use.",
     ),
+    "pandaset": DatasetSpec(
+        dataset_id="pandaset",
+        display_name="PandaSet 3D LiDAR + 6-Camera RGB (Scale AI / Hesai)",
+        tier="tier2",
+        task_kind=TaskKind.LIDAR_3D,
+        modalities=(SensorModality.LIDAR_PCD, SensorModality.RGB),
+        default_cvat_format="3d_option2",
+        license_id="PANDASET-COMMERCIAL",
+        license_tier=LicenseTier.PERMISSIVE_COMMERCIAL,
+        labels=("Car", "Pickup Truck", "Pedestrian", "Bicycle", "Bus", "Other Vehicle"),
+        related_context_supported=True,
+        source_url="https://huggingface.co/datasets/georghess/pandaset",
+        notes="No-cost commercial license; 103 sequences (10 Hz 360-deg LiDAR + front/surround RGB + persistent UUID 3D cuboids).",
+    ),
     # ---- Tier 2: Multimodal Adverse-Weather & Defense ISR Suite (10-80 GB) ----
     "flir_adas_v2": DatasetSpec(
         dataset_id="flir_adas_v2",

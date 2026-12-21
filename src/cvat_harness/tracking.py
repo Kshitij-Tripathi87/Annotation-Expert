@@ -461,11 +461,12 @@ def track_thermal_night_target(
 
     def _find_tophat_candidate(th: np.ndarray, cx_pred: float, cy_pred: float, radius: int, *, global_search: bool = False) -> tuple[tuple[int, int, int, int], float, float] | None:
         fh, fw = th.shape[:2]
+        osd_top = 48 if fh >= 480 else 0
         if global_search:
-            sx1, sy1, sx2, sy2 = 0, (48 if fh >= 480 else 0), fw, fh  # avoid top thermal OSD telemetry bar
+            sx1, sy1, sx2, sy2 = 0, osd_top, fw, fh  # avoid top thermal OSD telemetry bar
         else:
             sx1 = max(0, int(cx_pred - radius))
-            sy1 = max(0, int(cy_pred - radius))
+            sy1 = max(osd_top, int(cy_pred - radius))
             sx2 = min(fw, int(cx_pred + radius))
             sy2 = min(fh, int(cy_pred + radius))
         roi = th[sy1:sy2, sx1:sx2]
