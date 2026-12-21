@@ -76,7 +76,7 @@ class FakeVideoPredictor:
                 "out_obj_ids": np.array([7, 9]),
                 "out_binary_masks": np.stack([
                     np.pad(np.ones((2, 3), dtype=bool), ((1, 5), (2, 7))),
-                    np.pad(np.ones((3, 2), dtype=bool), ((4, 1), (8, 2))),
+                    np.pad(np.ones((3, 2), dtype=bool), ((2, 3), (5, 5))),
                 ]),
             },
         }

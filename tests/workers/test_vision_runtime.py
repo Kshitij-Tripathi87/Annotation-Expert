@@ -11,7 +11,7 @@ class FakeSamImageBackend:
     def __init__(self):
         self.calls = []
 
-    def segment_image(self, image, *, prompt, label):
+    def segment_image(self, image, *, prompt, label, positive_box=None, negative_box=None):
         self.calls.append((prompt, label, image.shape))
         mask = np.zeros(image.shape[:2], dtype=bool)
         mask[2:6, 3:9] = True
