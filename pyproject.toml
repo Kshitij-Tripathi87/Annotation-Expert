@@ -14,6 +14,7 @@ cvat = ["cvat-sdk[masks]"]
 dev = ["pytest"]
 vision-geometry = ["opencv-python-headless>=4.10,<5"]
 parquet = ["pyarrow"]
+pandaset = ["pandas"]
 agent = ["PySide6", "pynput", "mss", "faster-whisper", "sounddevice"]
 voice = ["sarvamai==0.1.50"]
 

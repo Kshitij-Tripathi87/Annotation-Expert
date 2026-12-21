@@ -18,6 +18,17 @@ from .converters import (
     load_yolo_slice,
 )
 from .manifests import build_jsonl_manifest, validate_cvat_backup_zip
+from .pandaset import (
+    PandasetCuboid,
+    PandasetFrame,
+    PandasetSequence,
+    enu_pose_from_gps,
+    evaluate_pandaset_lidar_tracking,
+    load_pandaset_sequence,
+    pandaset_reference_by_frame,
+    run_pandaset_lidar_eval,
+    score_pandaset_tracks,
+)
 from .validators import (
     ConversionReport,
     LicensePolicyError,
@@ -39,6 +50,9 @@ __all__ = [
     "DatasetSpec",
     "LicensePolicyError",
     "LicenseTier",
+    "PandasetCuboid",
+    "PandasetFrame",
+    "PandasetSequence",
     "SensorModality",
     "TaskKind",
     "ThermalInspection",
@@ -55,8 +69,14 @@ __all__ = [
     "load_coco_slice",
     "load_cvat_xml_1_1",
     "load_dut_parquet_slice",
+    "load_pandaset_sequence",
     "load_voc_slice",
     "load_yolo_slice",
+    "enu_pose_from_gps",
+    "evaluate_pandaset_lidar_tracking",
+    "pandaset_reference_by_frame",
+    "run_pandaset_lidar_eval",
+    "score_pandaset_tracks",
     "validate_3d_archive_sidecars",
     "validate_and_normalize_pcd",
     "validate_cvat_backup_zip",
