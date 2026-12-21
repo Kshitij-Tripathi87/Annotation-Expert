@@ -81,13 +81,15 @@ class VisionBackendTools:
         self._validate_context(context, frame, label)
         if max_candidates < 1 or max_candidates > 100:
             raise ValueError("max_candidates must be between 1 and 100")
-        candidates = self.backend.segment_image(
-            image,
-            prompt=(prompt or label),
-            label=label,
-            positive_box=positive_box,
-            negative_box=negative_box,
-        )
+        backend_kwargs: dict[str, Any] = {
+            "prompt": (prompt or label),
+            "label": label,
+        }
+        if positive_box is not None:
+            backend_kwargs["positive_box"] = positive_box
+        if negative_box is not None:
+            backend_kwargs["negative_box"] = negative_box
+        candidates = self.backend.segment_image(image, **backend_kwargs)
         candidates.sort(key=lambda candidate: float(candidate.score), reverse=True)
         output: list[VisionMaskProposal] = []
         for candidate in candidates[:max_candidates]:

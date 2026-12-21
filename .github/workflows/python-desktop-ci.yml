@@ -5,6 +5,9 @@ on:
     branches:
       - main
       - feat/agentic-core-and-hud
+      - feat/windows-hud-and-voice
+      - feat/portable-worker-and-modes
+      - feat/final-sprint-verified
   pull_request:
   workflow_dispatch:
 
@@ -40,7 +43,7 @@ jobs:
       - name: Install project and desktop test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[agent,dev,cvat,vision-geometry]"
+          python -m pip install -e ".[agent,dev,cvat,vision-geometry,voice]"
       - name: Compile source and tests
         run: python -m compileall -q src tests
       - name: Run Python tests

@@ -44,7 +44,7 @@ def make_bundle(tmp_path, private_key):
 
     def entry(path, kind, **extra):
         return {
-            "path": str(path.relative_to(root)),
+            "path": path.relative_to(root).as_posix(),
             "kind": kind,
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             **extra,
