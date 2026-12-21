@@ -24,7 +24,7 @@ import yaml
 from PIL import Image
 
 from .catalog import LicenseTier, TaskKind
-from .validators import inspect_and_normalize_thermal, validate_and_normalize_pcd
+from .validators import validate_and_normalize_pcd
 
 
 @dataclass(frozen=True)
@@ -66,11 +66,40 @@ def _sha256_file(path: Path) -> str:
 
 
 def _probe_image(path: Path) -> tuple[int, int, str, int, bool]:
-    arr = np.asarray(Image.open(path))
-    h, w = int(arr.shape[0]), int(arr.shape[1])
-    info = inspect_and_normalize_thermal(arr)
-    modality = "thermal_ir" if info.is_thermal_like else "rgb"
-    return w, h, modality, info.bit_depth, info.needs_agc
+    """Return (w, h, modality, bit_depth, needs_agc); same rules as inspect_and_normalize_thermal
+    without building the float32 AGC preview/percentiles the loaders never use.
+
+    JPEGs decode at 1/4 DCT scale (modality/bit-depth/gray checks only need coarse pixels);
+    reported width/height are always the original header dimensions.
+    """
+    with Image.open(path) as img:
+        w, h = int(img.size[0]), int(img.size[1])
+        if (img.format or "").upper() == "JPEG" and min(w, h) > 4:
+            img.draft(img.mode, (max(1, w // 4), max(1, h // 4)))
+        arr = np.asarray(img)
+    if arr.size == 0:
+        raise ValueError(f"Cannot probe empty image: {path}")
+    is_uint16 = arr.dtype == np.uint16
+    max_val = float(arr.max())
+    if is_uint16:
+        bits, agc = (14 if max_val <= 16383 else 16), True
+    elif arr.dtype == np.uint8:
+        bits, agc = 8, False
+    else:
+        bits, agc = (16 if max_val > 255 else 8), (max_val > 255 or arr.dtype.kind == "f")
+
+    gray_like = arr.ndim == 2 or (arr.ndim == 3 and arr.shape[2] == 1)
+    if not gray_like and arr.ndim == 3 and arr.shape[2] >= 3:
+        rgb = arr[..., :3]
+        if rgb.dtype == np.uint8:
+            r, g, b = (np.asarray(rgb[..., c], dtype=np.int16) for c in range(3))
+            chroma = float(np.max(np.abs(r - g) + np.abs(g - b)))
+        else:
+            f = rgb.astype(np.float32)
+            chroma = float(np.max(np.abs(f[..., 0] - f[..., 1]) + np.abs(f[..., 1] - f[..., 2])))
+        gray_like = chroma < 2.0
+    modality = "thermal_ir" if (gray_like or is_uint16) else "rgb"
+    return w, h, modality, bits, agc
 
 
 def _clip_xyxy(x1: float, y1: float, x2: float, y2: float, w: int, h: int) -> list[float] | None:

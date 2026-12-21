@@ -238,6 +238,45 @@ def test_coco_obb_voc_yolo_anti_uav_cvat_xml_tsv_and_manifests(tmp_path: Path):
     assert summary == {"kind": "project", "name": "tier1-smoke", "task_count": 1, "lightweight": False}
 
 
+def test_probe_image_fast_path_matches_thermal_inspection(tmp_path: Path):
+    from cvat_harness.datasets.converters import _probe_image
+    from cvat_harness.datasets.validators import inspect_and_normalize_thermal
+
+    gray = np.full((32, 48), 90, dtype=np.uint8)
+    gray[10:20, 10:20] = 200
+    rgb = np.zeros((32, 48, 3), dtype=np.uint8)
+    rgb[..., 0] = 200
+    rgb[..., 2] = 40
+    near_gray = np.full((16, 16, 3), 100, dtype=np.uint8)
+    near_gray[..., 0] = 101  # chroma 1 < 2.0 => still gray-like
+    u14 = np.full((32, 48), 2000, dtype=np.uint16)
+    u14[5:10, 5:10] = 12000
+    u16 = np.full((32, 48), 40000, dtype=np.uint16)
+
+    cases = {"gray_u8": gray, "rgb_u8": rgb, "near_gray_u8": near_gray, "uint16_14": u14, "uint16_16": u16}
+    for name, arr in cases.items():
+        path = tmp_path / f"{name}.png"
+        Image.fromarray(arr).save(path)
+        reloaded = np.asarray(Image.open(path))
+        info = inspect_and_normalize_thermal(reloaded)
+        expected = (
+            int(reloaded.shape[1]),
+            int(reloaded.shape[0]),
+            "thermal_ir" if info.is_thermal_like else "rgb",
+            info.bit_depth,
+            info.needs_agc,
+        )
+        assert _probe_image(path) == expected, name
+
+    # JPEG draft fast path keeps original dimensions and color/grayscale classification.
+    color_jpg = tmp_path / "color.jpg"
+    Image.fromarray(rgb).save(color_jpg)
+    plain_jpg = tmp_path / "plain.jpg"
+    Image.fromarray(gray).save(plain_jpg)
+    assert _probe_image(color_jpg) == (48, 32, "rgb", 8, False)
+    assert _probe_image(plain_jpg) == (48, 32, "thermal_ir", 8, False)
+
+
 def _jpeg_bytes(rgb_value: int = 120, w: int = 100, h: int = 80) -> bytes:
     arr = np.full((h, w, 3), rgb_value, dtype=np.uint8)
     buf = io.BytesIO()
