@@ -29,7 +29,7 @@ class HostedService:
     model_registry: ModelRegistry
     model_gateway: ModelGateway
     secrets: SecretProvider
-    adapter: Any
+    adapter: Any | None
     writeback: WritebackService
     orchestrator: Orchestrator
     dispatcher: ToolDispatcher | None = None
@@ -44,7 +44,8 @@ def build_hosted_service(
     object_store: ObjectStore,
     model_registry: ModelRegistry,
     secrets: SecretProvider,
-    adapter: Any,
+    adapter: Any | None = None,
+    adapter_resolver=None,
     model_gateway: ModelGateway | None = None,
     dispatcher: ToolDispatcher | None = None,
     agent_loop: AgentLoop | None = None,
@@ -52,7 +53,7 @@ def build_hosted_service(
     db.create_all()
     events = EventLog(db)
     gateway = model_gateway or ModelGateway(model_registry, secrets=secrets)
-    writeback = WritebackService(db, adapter)
+    writeback = WritebackService(db, adapter, adapter_resolver=adapter_resolver)
     orchestrator = Orchestrator(db, queue, events, writeback, model_gateway=gateway)
     active_dispatcher = dispatcher or build_default_dispatcher()
     active_loop = agent_loop or AgentLoop(

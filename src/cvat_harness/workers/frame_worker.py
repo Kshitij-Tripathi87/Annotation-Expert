@@ -13,12 +13,16 @@ from typing import Any, Callable
 import numpy as np
 from sqlalchemy import select
 
-from ..geometry import box_iou
+from ..geometry import box_iou, box_from_mask, encode_mask_points, decode_mask_points, mask_iou
 from ..server.contracts import RunState, canonical_digest
 from ..server.db import HostedRun, ProposalRecord, RunChunk, SaaSDatabase
 from ..server.events import EventLog
 
 ProposeFn = Callable[[np.ndarray, int, dict[str, Any]], list[dict[str, Any]]]
+
+
+class WorkerLeaseLost(RuntimeError):
+    """The broker lease is no longer owned by this worker."""
 
 
 def process_run_streaming(
@@ -29,8 +33,14 @@ def process_run_streaming(
     propose_fn: ProposeFn,
     *,
     crash_after_chunk: int | None = None,
+    lease_is_valid: Callable[[], bool] | None = None,
 ) -> RunState:
     """Execute a queued/running hosted run chunk-by-chunk with durable checkpoints."""
+    def assert_lease() -> None:
+        if lease_is_valid is not None and not lease_is_valid():
+            raise WorkerLeaseLost("Worker lost its queue lease; stopping before checkpoint commit")
+
+    assert_lease()
     with db.Session.begin() as s:
         run = s.get(HostedRun, run_id)
         if run is None:
@@ -44,6 +54,7 @@ def process_run_streaming(
         org_id = run.organization_id
         proj_id = run.project_id
         task_id = run.task_id
+        job_id = run.job_id
         frame_start = run.frame_start
         frame_end = run.frame_end
         chunk_frames = max(1, run.chunk_frames)
@@ -63,6 +74,9 @@ def process_run_streaming(
     prev_tracks: list[dict[str, Any]] = []
     next_track_num = 1
     total_decisions: Counter[str] = Counter()
+    label_names = list(classes)
+    if not label_names and hasattr(adapter, "get_label_names"):
+        label_names = list(adapter.get_label_names(task_id))
 
     # Load last completed chunk's checkpoint so restarts preserve track IDs seamlessly.
     with db.Session() as s:
@@ -90,6 +104,7 @@ def process_run_streaming(
         )
 
     for chunk_index, (c_start, c_end, frames) in enumerate(chunk_iter):
+        assert_lease()
         with db.Session() as s:
             if s.get(HostedRun, run_id).cancel_requested:
                 with db.Session.begin() as s2:
@@ -112,36 +127,113 @@ def process_run_streaming(
         chunk_proposals: list[dict[str, Any]] = []
         chunk_counts: Counter[str] = Counter()
         unresolved_frames: list[int] = []
-        ctx_info = {"selection": selection, "classes": classes, "task_id": task_id}
+        ctx_info = {
+            "selection": selection,
+            "classes": classes or label_names,
+            "label_names": label_names,
+            "organization_id": org_id,
+            "project_id": proj_id,
+            "run_id": run_id,
+            "task_id": task_id,
+            "job_id": job_id,
+            "frame_start": c_start,
+            "frame_end": c_end,
+        }
 
         for offset, image in enumerate(frames):
+            assert_lease()
             fi = c_start + offset
             raw_cands = propose_fn(image, fi, ctx_info)
             if not raw_cands:
                 unresolved_frames.append(fi)
+                # Keep a short explicit gap so an object can recover from one or two missed
+                # frame proposals, but never match to an indefinitely stale identity.
+                prev_tracks = [
+                    track for track in prev_tracks
+                    if fi - int(track.get("frame", fi - 3)) <= 2
+                ]
                 continue
-            # Link detections across consecutive frames and chunk boundaries by box IoU.
+
             cur_tracks: list[dict[str, Any]] = []
+            used_previous_tracks: set[int] = set()
             for obj_i, cand in enumerate(raw_cands):
+                mask = None
+                mask_points: list[int] | None = None
                 box = [int(v) for v in cand["box"]]
-                best_tid = None
-                best_iou = 0.0
-                for prev in prev_tracks:
-                    ov = box_iou(box, prev["box"])
-                    if ov >= 0.3 and ov > best_iou:
-                        best_iou = ov
-                        best_tid = prev["track_id"]
-                if best_tid is None:
+                if cand.get("mask") is not None:
+                    mask = np.asarray(cand["mask"]).astype(bool)
+                    if mask.ndim != 2 or not mask.any():
+                        unresolved_frames.append(fi)
+                        continue
+                    if mask.shape != image.shape[:2]:
+                        raise ValueError(
+                            f"proposer mask shape {mask.shape} does not match frame shape {image.shape[:2]}"
+                        )
+                    box = list(box_from_mask(mask))
+                    mask_points = encode_mask_points(mask)
+
+                label = str(cand["label"])
+                best_track_index: int | None = None
+                best_track_score = 0.0
+                for prev_index, previous in enumerate(prev_tracks):
+                    if prev_index in used_previous_tracks:
+                        continue
+                    if str(previous.get("label", label)) != label:
+                        continue
+                    previous_frame = int(previous.get("frame", fi - 1))
+                    frame_gap = fi - previous_frame
+                    if frame_gap < 1 or frame_gap > 2:
+                        continue
+
+                    overlap = 0.0
+                    previous_mask_points = previous.get("mask_points")
+                    previous_mask_shape = previous.get("mask_shape")
+                    if (
+                        mask is not None
+                        and previous_mask_points
+                        and previous_mask_shape == list(mask.shape)
+                    ):
+                        previous_mask = decode_mask_points(
+                            previous_mask_points,
+                            tuple(previous_mask_shape),
+                        )
+                        overlap = mask_iou(mask, previous_mask)
+                    else:
+                        overlap = box_iou(box, previous["box"])
+
+                    # Penalize short gaps slightly so a weak stale match loses to a current one.
+                    adjusted_overlap = overlap - (0.05 * (frame_gap - 1))
+                    if adjusted_overlap >= 0.2 and adjusted_overlap > best_track_score:
+                        best_track_score = adjusted_overlap
+                        best_track_index = prev_index
+
+                if best_track_index is None:
                     best_tid = f"t{next_track_num:04d}"
                     next_track_num += 1
+                else:
+                    best_tid = str(prev_tracks[best_track_index]["track_id"])
+                    used_previous_tracks.add(best_track_index)
+
                 decision = str(cand.get("decision", "review"))
                 chunk_counts[decision] += 1
                 total_decisions[decision] += 1
+                if mask is not None and mask_points is not None:
+                    geometry = {
+                        "type": "mask",
+                        "points": mask_points,
+                    }
+                else:
+                    geometry = {
+                        "type": "rectangle",
+                        "points": [int(v) for v in box],
+                    }
+
                 prop = {
                     "frame": fi,
                     "object_key": f"{fi}:{obj_i}",
-                    "label": str(cand["label"]),
+                    "label": label,
                     "box": box,
+                    "geometry": geometry,
                     "score": float(cand.get("score", 0.0)),
                     "track_id": best_tid,
                     "decision": decision,
@@ -152,21 +244,40 @@ def process_run_streaming(
                 }
                 chunk_proposals.append(prop)
                 if decision != "reject":
-                    cur_tracks.append({"track_id": best_tid, "box": box})
+                    track_state = {
+                        "track_id": best_tid,
+                        "label": label,
+                        "box": box,
+                        "frame": fi,
+                    }
+                    if mask_points is not None and mask is not None:
+                        track_state["mask_points"] = mask_points
+                        track_state["mask_shape"] = list(mask.shape)
+                    cur_tracks.append(track_state)
+
+            # Preserve unmatched tracks for at most two frames so brief occlusions or
+            # missed proposals can recover identity without keeping stale tracks forever.
+            for previous_index, previous in enumerate(prev_tracks):
+                if previous_index in used_previous_tracks:
+                    continue
+                if fi - int(previous.get("frame", fi - 3)) <= 2:
+                    cur_tracks.append(previous)
             prev_tracks = cur_tracks
 
         # Release frame chunk memory immediately before database commit.
         del frames
+        assert_lease()
 
         write_shapes = [
             {
                 "frame": p["frame"],
                 "label": p["label"],
-                "box": p["box"],
+                "type": p["geometry"]["type"],
+                "points": p["geometry"]["points"],
                 "attributes": {
                     "needs_review": p["decision"] == "review",
                     "confidence": round(float(p["score"]), 3),
-                    "source": p["model_id"],
+                    "source": "cvat-harness",
                     "run_id": run_id,
                     "track_id": p["track_id"] or "",
                 },
@@ -183,6 +294,7 @@ def process_run_streaming(
             "track_ids": sorted({p["track_id"] for p in chunk_proposals if p["track_id"]}),
         }
 
+        assert_lease()
         with db.Session.begin() as s:
             chunk = RunChunk(
                 organization_id=org_id,
@@ -208,7 +320,7 @@ def process_run_streaming(
                         frame=p["frame"],
                         object_key=p["object_key"],
                         label=p["label"],
-                        geometry_json=p["box"],
+                        geometry_json=p["geometry"],
                         score=p["score"],
                         track_id=p["track_id"],
                         review_state=p["decision"],
@@ -234,6 +346,7 @@ def process_run_streaming(
         if crash_after_chunk is not None and chunk_index == crash_after_chunk:
             raise RuntimeError(f"Simulated worker crash after chunk {chunk_index}")
 
+    assert_lease()
     with db.Session.begin() as s:
         run = s.get(HostedRun, run_id)
         run.status = RunState.CHUNK_REVIEW.value

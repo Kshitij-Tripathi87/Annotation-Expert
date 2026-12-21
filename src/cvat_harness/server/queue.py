@@ -1,6 +1,6 @@
 """Queue abstraction with leases, fencing tokens, and idempotent enqueueing.
 
-PostgreSQL remains the durable source of truth; Redis is only the transport/coordination queue.
+PostgreSQL remains the durable source of truth; Redis and SQS are transport/coordination queues.
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ class QueueMessage:
 class WorkQueue(Protocol):
     def enqueue(self, queue_name: str, idempotency_key: str, payload: dict[str, Any]) -> str: ...
     def lease(self, queue_name: str, lease_seconds: float = 60.0) -> QueueMessage | None: ...
+    def extend(self, message_id: str, lease_token: str, lease_seconds: float = 60.0) -> bool: ...
     def ack(self, message_id: str, lease_token: str) -> bool: ...
     def nack(self, message_id: str, lease_token: str, requeue: bool = True) -> bool: ...
 
@@ -102,6 +103,17 @@ class InMemoryWorkQueue:
                     attempts=msg["attempts"],
                 )
             return None
+
+    def extend(self, message_id: str, lease_token: str, lease_seconds: float = 60.0) -> bool:
+        """Renew a lease only while the caller still owns its current token."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        with self._lock:
+            msg = self._messages.get(message_id)
+            if msg is None or msg["acked"] or msg["lease_token"] != lease_token:
+                return False
+            msg["leased_until"] = time.time() + float(lease_seconds)
+            return True
 
     def ack(self, message_id: str, lease_token: str) -> bool:
         with self._lock:
@@ -227,6 +239,34 @@ class RedisWorkQueue:
             attempts=attempts,
         )
 
+    def extend(self, message_id: str, lease_token: str, lease_seconds: float = 60.0) -> bool:
+        """Atomically renew a Redis lease if the token still belongs to this worker."""
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        raw = self._r.get(self._msg_key(message_id))
+        if not raw:
+            return False
+        message = json.loads(raw)
+        processing_key = self._processing_key(message["queue_name"])
+        lease_key = f"{self._prefix}:lease:{message_id}"
+        deadline = time.time() + float(lease_seconds)
+        script = (
+            "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end "
+            "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]) "
+            "redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4]) return 1"
+        )
+        result = self._r.eval(
+            script,
+            2,
+            lease_key,
+            processing_key,
+            lease_token,
+            max(1, int(lease_seconds)),
+            deadline,
+            message_id,
+        )
+        return bool(result)
+
     def ack(self, message_id: str, lease_token: str) -> bool:
         current = self._r.get(f"{self._prefix}:lease:{message_id}")
         if current != lease_token:
@@ -253,4 +293,173 @@ class RedisWorkQueue:
             if requeue:
                 pipe.rpush(self._list_key(queue_name), message_id)
         pipe.execute()
+        return True
+
+
+class SqsWorkQueue:
+    """AWS SQS FIFO transport implementing the same worker lease contract.
+
+    SQS visibility timeout is the lease. The receipt handle is the fencing token used by
+    extend/ack/nack; stale receipt handles are rejected by AWS. Durable run idempotency remains
+    in PostgreSQL; FIFO message deduplication adds a broker-level five-minute duplicate window.
+    """
+
+    def __init__(
+        self,
+        queue_urls: dict[str, str],
+        *,
+        region_name: str | None = None,
+        client: Any | None = None,
+    ):
+        if not queue_urls:
+            raise ValueError("at least one SQS queue URL is required")
+        if any(not url.endswith(".fifo") for url in queue_urls.values()):
+            raise ValueError("CVAT-HARNESS SQS queues must be FIFO queues")
+        self._queue_urls = dict(queue_urls)
+        self._leased_queue_by_message: dict[str, str] = {}
+        self._leased_token_by_message: dict[str, str] = {}
+        self._lock = threading.Lock()
+        if client is not None:
+            self._client = client
+        else:
+            try:
+                import boto3
+            except ImportError:
+                raise RuntimeError("boto3 is required for SQS worker queues") from None
+            self._client = boto3.client("sqs", region_name=region_name)
+
+    def _queue_url(self, queue_name: str) -> str:
+        url = self._queue_urls.get(queue_name)
+        if not url:
+            raise KeyError(f"No SQS URL configured for logical queue {queue_name!r}")
+        return url
+
+    def enqueue(self, queue_name: str, idempotency_key: str, payload: dict[str, Any]) -> str:
+        import hashlib
+
+        queue_url = self._queue_url(queue_name)
+        deduplication_id = hashlib.sha256(
+            f"{queue_name}:{idempotency_key}".encode("utf-8")
+        ).hexdigest()
+        tenant_scope = str(payload.get("organization_id") or "")
+        project_scope = str(payload.get("project_id") or "")
+        task_scope = str(payload.get("task_id") or "")
+        group_seed = (
+            f"{queue_name}:{tenant_scope}:{project_scope}:{task_scope}"
+            if tenant_scope and project_scope
+            else f"{queue_name}:{idempotency_key}"
+        )
+        group_id = hashlib.sha256(group_seed.encode("utf-8")).hexdigest()[:64]
+        response = self._client.send_message(
+            QueueUrl=queue_url,
+            MessageBody=json.dumps({
+                "queue_name": queue_name,
+                "idempotency_key": idempotency_key,
+                "payload": payload,
+            }),
+            MessageGroupId=group_id,
+            MessageDeduplicationId=deduplication_id,
+        )
+        return str(response["MessageId"])
+
+    def lease(self, queue_name: str, lease_seconds: float = 60.0) -> QueueMessage | None:
+        if lease_seconds <= 0 or lease_seconds > 43200:
+            raise ValueError("SQS visibility lease must be between 1 second and 12 hours")
+        queue_url = self._queue_url(queue_name)
+        response = self._client.receive_message(
+            QueueUrl=queue_url,
+            MaxNumberOfMessages=1,
+            WaitTimeSeconds=1,
+            VisibilityTimeout=max(1, int(lease_seconds)),
+            AttributeNames=["ApproximateReceiveCount", "SentTimestamp"],
+        )
+        messages = response.get("Messages", [])
+        if not messages:
+            return None
+        raw = messages[0]
+        body = json.loads(raw["Body"])
+        if body.get("queue_name") != queue_name or not isinstance(body.get("payload"), dict):
+            # Malformed queue messages are not acknowledged as valid worker jobs.
+            raise ValueError("SQS message body does not match the requested logical queue")
+        message_id = str(raw["MessageId"])
+        receipt_handle = str(raw["ReceiptHandle"])
+        attributes = raw.get("Attributes", {}) or {}
+        attempts = int(attributes.get("ApproximateReceiveCount", "1"))
+        deadline = time.time() + float(lease_seconds)
+        with self._lock:
+            self._leased_queue_by_message[message_id] = queue_name
+            self._leased_token_by_message[message_id] = receipt_handle
+        return QueueMessage(
+            message_id=message_id,
+            queue_name=queue_name,
+            idempotency_key=str(body.get("idempotency_key", "")),
+            payload=dict(body["payload"]),
+            lease_token=receipt_handle,
+            fencing_number=attempts,
+            leased_until=deadline,
+            attempts=attempts,
+        )
+
+    def _leased_url(self, message_id: str) -> str | None:
+        with self._lock:
+            queue_name = self._leased_queue_by_message.get(message_id)
+        return self._queue_urls.get(queue_name) if queue_name else None
+
+    def _owns_lease(self, message_id: str, lease_token: str) -> bool:
+        with self._lock:
+            return self._leased_token_by_message.get(message_id) == lease_token
+
+    def extend(self, message_id: str, lease_token: str, lease_seconds: float = 60.0) -> bool:
+        if lease_seconds <= 0 or lease_seconds > 43200:
+            raise ValueError("SQS visibility lease must be between 1 second and 12 hours")
+        if not self._owns_lease(message_id, lease_token):
+            return False
+        queue_url = self._leased_url(message_id)
+        if queue_url is None:
+            return False
+        try:
+            self._client.change_message_visibility(
+                QueueUrl=queue_url,
+                ReceiptHandle=lease_token,
+                VisibilityTimeout=max(1, int(lease_seconds)),
+            )
+            return True
+        except Exception:
+            return False
+
+    def ack(self, message_id: str, lease_token: str) -> bool:
+        if not self._owns_lease(message_id, lease_token):
+            return False
+        queue_url = self._leased_url(message_id)
+        if queue_url is None:
+            return False
+        try:
+            self._client.delete_message(QueueUrl=queue_url, ReceiptHandle=lease_token)
+        except Exception:
+            return False
+        with self._lock:
+            if self._leased_token_by_message.get(message_id) == lease_token:
+                self._leased_queue_by_message.pop(message_id, None)
+                self._leased_token_by_message.pop(message_id, None)
+        return True
+
+    def nack(self, message_id: str, lease_token: str, requeue: bool = True) -> bool:
+        if not self._owns_lease(message_id, lease_token):
+            return False
+        queue_url = self._leased_url(message_id)
+        if queue_url is None:
+            return False
+        try:
+            if requeue:
+                self._client.change_message_visibility(
+                    QueueUrl=queue_url,
+                    ReceiptHandle=lease_token,
+                    VisibilityTimeout=0,
+                )
+            else:
+                self._client.delete_message(QueueUrl=queue_url, ReceiptHandle=lease_token)
+        except Exception:
+            return False
+        with self._lock:
+            self._leased_queue_by_message.pop(message_id, None)
         return True

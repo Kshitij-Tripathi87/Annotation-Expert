@@ -40,25 +40,18 @@ from cvat_harness.workers.reconciliation_worker import ReconciliationWorker
 def _planner_transport() -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers.get("Authorization") == "Bearer test-planner-key"
+        user_content = json.loads(request.content.decode())["messages"][1]["content"]
+        is_annotation = "Annotate the visible part" in user_content
+        intent = {
+            "action": "annotate_range" if is_annotation else "track_selected_part",
+            "summary": "Prepare a draft annotation for review." if is_annotation else "Track the selected part across the current frame range.",
+            "scope_kind": "current_context",
+            "frame_start": None,
+            "frame_end": None,
+        }
         return httpx.Response(
             200,
-            json={
-                "choices": [
-                    {
-                        "message": {
-                            "content": json.dumps(
-                                {
-                                    "action": "track_selected_part",
-                                    "summary": "Track the selected part across the current frame range (drafts require review).",
-                                    "scope_kind": "current_context",
-                                    "frame_start": None,
-                                    "frame_end": None,
-                                }
-                            )
-                        }
-                    }
-                ]
-            },
+            json={"choices": [{"message": {"content": json.dumps(intent)}}]},
         )
 
     return httpx.MockTransport(handler)
@@ -299,3 +292,203 @@ def test_write_timeout_enters_reconciliation_required_never_blind_retry(tmp_path
     assert settled[0]["state"] == "conflict"
     with svc.db.Session() as s:
         assert s.query(MutationRecord).one().state == "conflict"
+
+
+
+def test_mask_geometry_survives_proposal_review_cvat_writeback_and_readback(tmp_path: Path):
+    client, svc, worker, adapter, tok = _setup(tmp_path)
+    h = {"Authorization": f"Bearer {tok}"}
+
+    req = RunCreateRequest(
+        project_id="proj-1",
+        task_id=100,
+        job_id=200,
+        frame_start=0,
+        frame_end=1,
+        command_text="Annotate the visible part on these frames.",
+        classes=["part"],
+        chunk_frames=2,
+        idempotency_key="e2e-mask-writeback-001",
+    )
+    created = client.post("/v1/runs", headers=h, json=req.model_dump(mode="json"))
+    assert created.status_code == 202
+    run_id = created.json()["run_id"]
+
+    def propose_mask(image: np.ndarray, frame: int, ctx: dict) -> list[dict]:
+        mask = np.zeros(image.shape[:2], dtype=bool)
+        mask[20 + frame : 45 + frame, 30 + frame : 60 + frame] = True
+        return [{
+            "label": "part",
+            "mask": mask,
+            "box": [30 + frame, 20 + frame, 60 + frame, 45 + frame],
+            "score": 0.94,
+            "decision": "review",
+            "model_id": "test-sam-mask",
+            "model_version": "v1",
+            "provenance": "local_model",
+            "reasons": ["mask-proposal"],
+        }]
+
+    mask_worker = InferenceWorker(
+        svc.db,
+        svc.queue,
+        svc.events,
+        adapter,
+        propose_mask,
+    )
+    assert mask_worker.process_one() is True
+
+    run = client.get(f"/v1/runs/{run_id}", headers=h).json()
+    assert run["status"] == "CHUNK_REVIEW"
+    assert len(run["chunks"]) == 1
+    proposals = run["chunks"][0]["proposals"]
+    assert len(proposals) == 2
+    assert all(item["geometry_json"]["type"] == "mask" for item in proposals)
+    assert proposals[0]["track_id"] == proposals[1]["track_id"]
+    assert all(len(item["geometry_json"]["points"]) > 4 for item in proposals)
+
+    chunk = run["chunks"][0]
+    approval = client.post(
+        f"/v1/runs/{run_id}/chunks/0/approve",
+        headers=h,
+        json=ChunkApprovalRequest(
+            payload_digest=chunk["payload_digest"],
+            base_revision=chunk["base_revision"],
+            nonce="nonce-mask-approve-001",
+        ).model_dump(),
+    )
+    assert approval.status_code == 200
+    result = approval.json()
+    assert result["write_receipt"]["state"] == "verified"
+    assert result["readback"]["matched"] is True
+
+    annotation_rows = [
+        row for frame in range(2)
+        for row in adapter.read_annotations(100, frame)
+        if row["attributes"].get("run_id") == run_id
+    ]
+    assert len(annotation_rows) == 2
+    assert all(row["type"] == "mask" for row in annotation_rows)
+    assert all(row["points"][-4:] for row in annotation_rows)
+    assert annotation_rows[0]["attributes"]["track_id"] == annotation_rows[1]["attributes"]["track_id"]
+
+
+def test_pixel_mask_track_identity_is_checkpointed_across_chunks(tmp_path: Path):
+    client, svc, worker, adapter, tok = _setup(tmp_path)
+    headers = {"Authorization": f"Bearer {tok}"}
+    request = RunCreateRequest(
+        project_id="proj-1",
+        task_id=100,
+        job_id=200,
+        frame_start=0,
+        frame_end=1,
+        command_text="Annotate the visible part across these frames.",
+        classes=["part"],
+        chunk_frames=1,
+        idempotency_key="e2e-mask-track-checkpoint-001",
+    )
+    response = client.post("/v1/runs", headers=headers, json=request.model_dump(mode="json"))
+    assert response.status_code == 202
+    run_id = response.json()["run_id"]
+
+    def propose_mask(image: np.ndarray, frame: int, ctx: dict) -> list[dict]:
+        mask = np.zeros(image.shape[:2], dtype=bool)
+        # The object shifts slightly; the mask overlap stays high while geometry is pixel-based.
+        mask[20 + frame : 45 + frame, 30 + frame : 60 + frame] = True
+        return [{
+            "label": "part",
+            "mask": mask,
+            "box": [30 + frame, 20 + frame, 60 + frame, 45 + frame],
+            "score": 0.94,
+            "decision": "review",
+            "model_id": "test-sam-mask",
+            "model_version": "v1",
+            "provenance": "local_model",
+            "reasons": ["mask-proposal"],
+        }]
+
+    mask_worker = InferenceWorker(
+        svc.db, svc.queue, svc.events, adapter, propose_mask
+    )
+    assert mask_worker.process_one() is True
+
+    run = client.get(f"/v1/runs/{run_id}", headers=headers).json()
+    assert run["status"] == "CHUNK_REVIEW"
+    assert len(run["chunks"]) == 2
+    first = run["chunks"][0]["proposals"][0]
+    second = run["chunks"][1]["proposals"][0]
+    assert first["geometry_json"]["type"] == "mask"
+    assert second["geometry_json"]["type"] == "mask"
+    assert first["track_id"] == second["track_id"]
+
+    with svc.db.Session() as session:
+        from cvat_harness.server.db import RunChunk
+        persisted = session.query(RunChunk).filter(
+            RunChunk.run_id == run_id,
+            RunChunk.chunk_index == 0,
+        ).one()
+        tail = persisted.checkpoint_json["tail_tracks"][0]
+        assert tail["track_id"] == first["track_id"]
+        assert tail["mask_points"]
+        assert tail["mask_shape"] == [100, 120]
+        assert tail["frame"] == 0
+
+
+def test_pixel_mask_track_identity_is_checkpointed_across_chunks(tmp_path: Path):
+    client, svc, worker, adapter, tok = _setup(tmp_path)
+    headers = {"Authorization": f"Bearer {tok}"}
+    request = RunCreateRequest(
+        project_id="proj-1",
+        task_id=100,
+        job_id=200,
+        frame_start=0,
+        frame_end=1,
+        command_text="Annotate the visible part across these frames.",
+        classes=["part"],
+        chunk_frames=1,
+        idempotency_key="e2e-mask-track-checkpoint-001",
+    )
+    response = client.post("/v1/runs", headers=headers, json=request.model_dump(mode="json"))
+    assert response.status_code == 202
+    run_id = response.json()["run_id"]
+
+    def propose_mask(image: np.ndarray, frame: int, ctx: dict) -> list[dict]:
+        mask = np.zeros(image.shape[:2], dtype=bool)
+        mask[20 + frame : 45 + frame, 30 + frame : 60 + frame] = True
+        return [{
+            "label": "part",
+            "mask": mask,
+            "box": [30 + frame, 20 + frame, 60 + frame, 45 + frame],
+            "score": 0.94,
+            "decision": "review",
+            "model_id": "test-sam-mask",
+            "model_version": "v1",
+            "provenance": "local_model",
+            "reasons": ["mask-proposal"],
+        }]
+
+    mask_worker = InferenceWorker(
+        svc.db, svc.queue, svc.events, adapter, propose_mask
+    )
+    assert mask_worker.process_one() is True
+
+    run = client.get(f"/v1/runs/{run_id}", headers=headers).json()
+    assert run["status"] == "CHUNK_REVIEW"
+    assert len(run["chunks"]) == 2
+    first = run["chunks"][0]["proposals"][0]
+    second = run["chunks"][1]["proposals"][0]
+    assert first["geometry_json"]["type"] == "mask"
+    assert second["geometry_json"]["type"] == "mask"
+    assert first["track_id"] == second["track_id"]
+
+    with svc.db.Session() as session:
+        from cvat_harness.server.db import RunChunk
+        persisted = session.query(RunChunk).filter(
+            RunChunk.run_id == run_id,
+            RunChunk.chunk_index == 0,
+        ).one()
+        tail = persisted.checkpoint_json["tail_tracks"][0]
+        assert tail["track_id"] == first["track_id"]
+        assert tail["mask_points"]
+        assert tail["mask_shape"] == [100, 120]
+        assert tail["frame"] == 0
