@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import httpx
 import numpy as np
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -160,6 +162,7 @@ def test_local_api_routes_and_kill_switch(tmp_path: Path):
     mem.close()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 INPUT struct layout is Windows-only")
 def test_win32_input_struct_abi_and_extended_vks():
     import ctypes
     import struct

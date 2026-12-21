@@ -6,6 +6,16 @@ from cvat_harness.config import BackendSpec
 from cvat_harness.cvat_adapter import CvatSdkAdapter, build_adapter
 
 
+def _plain(value):
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if hasattr(value, "to_dict"):
+        return _plain(value.to_dict())
+    return value
+
+
 class FakeTask:
     def __init__(self):
         self.labels = [{"id": 7, "name": "cube", "attributes": [
@@ -31,7 +41,8 @@ class FakeTask:
         deleted = set(patch.get("deleted_annotation_ids", []))
         self.shapes = [s for s in self.shapes if s["id"] not in deleted]
         for item in create_params or []:
-            shape = dict(item)
+            shape = _plain(item)
+            shape["attributes"] = _plain(shape.get("attributes") or [])
             shape["id"] = max((s["id"] for s in self.shapes), default=0) + 1
             self.shapes.append(shape)
 

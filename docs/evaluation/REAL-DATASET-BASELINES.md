@@ -54,12 +54,13 @@ are reference-free.
 | Detection compute | 242.06 s (~3.03 s/frame, single process) |
 | Tracking compute | 0.13 s |
 
-The baseline tracks 12 long-lived cars with same-ID occlusion recovery and no post-exit
-phantoms, but precision/recall are modest: the 55 m reference set averages ~23 cars/frame
-while the clustering detector emits ~11 raw detections/frame and tracker coasting adds
-predicted frames. Next steps to improve the score: faster/cleaner ground + Euclidean
-clustering, detections for distant/occluded vehicles, and tighter occlusion coasting. The
-3 s/frame detector is the current bottleneck and should be optimized before wide sweeps.
+The baseline confirms 43 tracks, with the scorer's top-12 matched reference/prediction pairs
+reporting 0 ID switches and 0 post-exit phantom frames. Precision/recall are modest: the 55 m
+reference set averages ~23 cars/frame while the clustering detector emits ~11 raw
+detections/frame and tracker coasting adds predicted frames. Next steps to improve the score:
+faster/cleaner ground + Euclidean clustering, detections for distant/occluded vehicles, and
+tighter occlusion coasting. The 3 s/frame detector is the current bottleneck and should be
+optimized before wide sweeps.
 
 Reproduce (after extracting sequence 011 under `eval_data/fresh_set/pandaset/`):
 
