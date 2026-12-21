@@ -23,7 +23,7 @@ from cvat_harness.agent.ui import Overlay
 from cvat_harness.backends.vision_tools import VisionBackendTools
 from cvat_harness.cvat_adapter import MockCVAT
 from cvat_harness.desktop.local_screen_agent import ForegroundWindowInfo, LocalScreenAgent
-from cvat_harness.desktop.user_settings import UserSettings, VoiceSettings
+from cvat_harness.desktop.user_settings import LocalAgentSettings, UserSettings, VoiceSettings
 from cvat_harness.server.app import create_hosted_app
 from cvat_harness.server.auth import Principal, TokenAuthenticator
 from cvat_harness.server.contracts import ModelRole, Role
@@ -54,7 +54,10 @@ def test_track1_salient_screen_segmentation_overlay_confirm_clear_and_tts_error(
     ov = Overlay(QRect(0, 0, 240, 180))
     tts = SilentTts()
     agent = LocalScreenAgent(
-        UserSettings(voice=VoiceSettings(tts_enabled=True)),
+        UserSettings(
+            voice=VoiceSettings(tts_enabled=True),
+            local_agent=LocalAgentSettings(mode="assist_overlay"),
+        ),
         gh,
         overlay=ov,
         tts=tts,
