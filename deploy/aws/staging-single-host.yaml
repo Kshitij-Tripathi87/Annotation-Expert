@@ -1,0 +1,208 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CVAT-Harness single-host staging deployment: ephemeral EC2 host running the hosted
+  multi-tenant FastAPI service under systemd with a SQLite metadata store. Intended for
+  staging/pilot demos, not production HA; optionally auto-terminates at a fixed UTC time.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the staging host (use the account default VPC for a quick demo).
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet with route to an internet gateway (needed to install packages).
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Default: ami-01545e17d67f713fd
+    Description: Ubuntu 24.04 x86_64 AMI in ap-south-1 (override for other regions).
+  InstanceType:
+    Type: String
+    Default: m7i-flex.large
+    AllowedValues: [t3.small, t3.medium, m7i-flex.large]
+  AllowedCidr:
+    Type: String
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+    Description: CIDR allowed to reach the API on TCP 8080 (restrict to your workstation /32).
+  RepoUrl:
+    Type: String
+    Default: https://github.com/Kshitij-Tripathi87/Project-Vision-Harness.git
+  Branch:
+    Type: String
+    Default: feat/pandaset-reference-free-eval
+  BootstrapTokenSha256:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '^[0-9a-f]{64}$'
+    Description: SHA-256 hex digest of the bootstrap bearer token (never store the plaintext here).
+  BootstrapOrgId:
+    Type: String
+    Default: org-staging-demo
+  BootstrapUserId:
+    Type: String
+    Default: staging-annotator
+  BootstrapProjects:
+    Type: String
+    Default: proj-staging-demo
+  TerminateAt:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$'
+    Description: >-
+      Optional UTC timestamp for automatic instance termination in EventBridge Scheduler
+      "at(...)" format (YYYY-MM-DDTHH:MM:SS). Leave empty to disable auto-termination.
+
+Conditions:
+  HasTermination: !Not [!Equals [!Ref TerminateAt, ""]]
+
+Resources:
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Project
+          Value: CVAT-Harness
+
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref HostRole
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: CVAT-Harness staging API on TCP 8080 from an allowed CIDR
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref AllowedCidr
+      Tags:
+        - Key: Project
+          Value: CVAT-Harness
+
+  Host:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref Profile
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          AssociatePublicIpAddress: true
+          SubnetId: !Ref SubnetId
+          GroupSet:
+            - !Ref SecurityGroup
+      InstanceInitiatedShutdownBehavior: terminate
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: cvat-harness-staging-api
+        - Key: Project
+          Value: CVAT-Harness
+        - Key: Environment
+          Value: staging
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > /var/log/pvh-deploy.log 2>&1
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=5 -qq update
+          apt-get -o Acquire::Retries=5 -y -qq install python3 python3-venv python3-pip git ca-certificates curl
+          git clone --depth 1 --branch '${Branch}' '${RepoUrl}' /opt/pvh-app
+          python3 -m venv /opt/pvh-venv
+          /opt/pvh-venv/bin/pip install --no-cache-dir --upgrade pip wheel
+          /opt/pvh-venv/bin/pip install --no-cache-dir /opt/pvh-app
+          mkdir -p /var/lib/pvh/objects
+          cat > /opt/pvh-api.env <<'EOF'
+          PVH_DATABASE_URL=sqlite:////var/lib/pvh/pvh.db
+          PVH_QUEUE_BACKEND=memory
+          PVH_OBJECT_DIR=/var/lib/pvh/objects
+          PVH_BOOTSTRAP_TOKEN_SHA256=${BootstrapTokenSha256}
+          PVH_BOOTSTRAP_ORG_ID=${BootstrapOrgId}
+          PVH_BOOTSTRAP_USER_ID=${BootstrapUserId}
+          PVH_BOOTSTRAP_ROLE=admin
+          PVH_BOOTSTRAP_PROJECTS=${BootstrapProjects}
+          EOF
+          chmod 600 /opt/pvh-api.env
+          cat > /etc/systemd/system/pvh-api.service <<'EOF'
+          [Unit]
+          Description=CVAT-Harness hosted API
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          WorkingDirectory=/var/lib/pvh
+          EnvironmentFile=/opt/pvh-api.env
+          ExecStart=/opt/pvh-venv/bin/python -m uvicorn cvat_harness.server.asgi:app --host 0.0.0.0 --port 8080
+          Restart=always
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          systemctl daemon-reload
+          systemctl enable --now pvh-api.service
+          echo "deploy-complete $(date -u +%FT%TZ)"
+
+  DeadlineRole:
+    Type: AWS::IAM::Role
+    Condition: HasTermination
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: TerminateThisStagingHost
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Host}"
+
+  Deadline:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasTermination
+    Properties:
+      ScheduleExpression: !Sub "at(${TerminateAt})"
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ec2:terminateInstances
+        RoleArn: !GetAtt DeadlineRole.Arn
+        Input: !Sub '{"InstanceIds":["${Host}"]}'
+
+Outputs:
+  InstanceId:
+    Value: !Ref Host
+  PublicIp:
+    Value: !GetAtt Host.PublicIp
+  HealthUrl:
+    Value: !Sub "http://${Host.PublicIp}:8080/health"
+  ReadyUrl:
+    Value: !Sub "http://${Host.PublicIp}:8080/ready"
+  TerminateAtUtc:
+    Value: !If [HasTermination, !Ref TerminateAt, "manual"]
