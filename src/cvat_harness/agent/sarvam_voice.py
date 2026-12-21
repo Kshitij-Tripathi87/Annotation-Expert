@@ -381,7 +381,6 @@ class SarvamVoiceTts:
 
         def _worker() -> None:
             try:
-                sd = self._sd if self._sd is not None else _load_sounddevice()
                 # Pipeline synthesis: start sentence N+1 while sentence N plays for natural human turn-taking.
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="pvh-tts-pf") as pool:
                     next_future = pool.submit(self.synthesize_wav, sentences[0])
@@ -394,6 +393,7 @@ class SarvamVoiceTts:
                         if _is_stale():
                             return
                         samples, rate = self._decode_pcm(wav_bytes)
+                        sd = self._sd if self._sd is not None else _load_sounddevice()
                         sd.play(samples, samplerate=rate, blocking=True)
             except Exception as exc:
                 if not _is_stale() and on_error is not None:
