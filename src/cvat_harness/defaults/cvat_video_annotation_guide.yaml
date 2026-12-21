@@ -1,0 +1,43 @@
+schema_version: cvat-video-guide.v1
+source_url: https://www.cvat.ai/resources/blog/video-annotation-guide
+source_published: "2026-03-24"
+
+# Core CVAT video annotation discipline embedded into CVAT-Harness agents.
+workflow:
+  default_mode: track            # Persistent unique ID across time, never frame-by-frame shapes
+  segment_max_seconds: 60        # Prefer shorter <1 min chunks for review/QA/bandwidth
+  human_in_the_loop: true        # Agent proposes draft tracks; human reviews & confirms writes
+  allowed_primitives: [box, polygon, polyline, ellipse, skeleton, cuboid]
+
+keyframe_rules:
+  - place_at_birth_frame
+  - place_at_direction_or_speed_change
+  - place_at_scale_change_pct: 20
+  - place_at_occlusion_enter
+  - place_at_occlusion_exit_and_reacquire
+  - place_at_last_visible_frame
+  - place_outside_flag_at_first_absent_frame
+  - interpolate_linear_between_keyframes
+  - audit_mid_span_frames_for_drift
+
+lifecycle_semantics:
+  occluded: "Object still exists in scene behind an obstacle; keep track_id active with occluded=1."
+  outside: "Object exited FOV or vanished; set outside=1 and NEVER fabricate boxes after exit."
+  reentry: "When the same object re-emerges, resume with the same unique track_id (do not split ID)."
+  uncertainty: "Flag low-confidence, blurred, tiny, or drifted frames with decision=review."
+
+thermal_night_rules:
+  modality: lwir_thermal_night
+  low_light_rgb_enhance_default: false   # Never apply RGB gamma boost blindly to raw thermal IR
+  tight_boxes_exclude_bloom_halo: true
+  compensate_camera_pan_motion: true
+  flag_tiny_target_below_px: 16
+  handle_thermal_crossover_as_review: true
+  verify_agc_normalization: true
+  never_interpolate_across_long_absence: true
+
+quality_controls:
+  enforce_consistent_class_names: true
+  measure_iou_and_center_error_against_gt: true
+  bidirectional_review_feedback: true
+  record_versioned_exports_and_audit_receipts: true
