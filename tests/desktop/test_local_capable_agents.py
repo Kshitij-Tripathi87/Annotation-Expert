@@ -10,7 +10,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from cvat_harness.local_core.computer_use import (
+    ActionResult,
     ComputerUseEngine,
+    FocusLostError,
+    _EXTENDED_VKS,
+    _build_win32_input_types,
     classify_action_risk,
     compute_change_score,
 )
@@ -154,3 +158,102 @@ def test_local_api_routes_and_kill_switch(tmp_path: Path):
     assert ab.status_code == 200 and ab.json()["aborted"] is True
     assert comp.is_aborted is True
     mem.close()
+
+
+def test_win32_input_struct_abi_and_extended_vks():
+    import ctypes
+    import struct
+
+    INPUT, _MI, _KI, _U = _build_win32_input_types()
+    if struct.calcsize("P") == 8:
+        assert ctypes.sizeof(INPUT) == 40
+    # Extended navigation keys: PgUp/PgDn/End/Home/Left/Up/Right/Down/Insert/Delete
+    for vk in (0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E):
+        assert vk in _EXTENDED_VKS
+
+
+def test_kill_switch_drains_queued_actions_mid_stream():
+    import threading
+    import time
+
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    comp = ComputerUseEngine(screen_grabber=lambda: img, dry_run=True)
+    started = threading.Event()
+    sentinels: list[str] = []
+    out: list[ActionResult] = []
+
+    def _slow() -> ActionResult:
+        started.set()
+        for _ in range(30):
+            comp._check_abort()
+            time.sleep(0.02)
+        return ActionResult("slow", True, "ok", "finished", "reversible_ui")
+
+    def _never(tag: str) -> ActionResult:
+        sentinels.append(tag)
+        return ActionResult(tag, True, "ok", "should not run", "reversible_ui")
+
+    comp.enqueue_action("slow", _slow)
+    comp.enqueue_action("q2", lambda: _never("q2"))
+    comp.enqueue_action("q3", lambda: _never("q3"))
+
+    th = threading.Thread(target=lambda: out.extend(comp.drain_queue()), daemon=True)
+    th.start()
+    assert started.wait(timeout=2.0)
+    dropped = comp.abort()
+    th.join(timeout=2.0)
+
+    assert not th.is_alive()
+    assert comp.is_aborted is True
+    assert dropped == 2
+    assert comp.dropped_queued_count == 2
+    assert sentinels == []
+    assert len(out) == 1 and out[0].status == "aborted"
+
+
+def test_focus_lost_halts_queue_and_fails_closed_on_targeted_actions():
+    import sys
+
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    comp = ComputerUseEngine(screen_grabber=lambda: img, dry_run=False)
+    sentinels: list[str] = []
+
+    def _raise_focus(_hwnd):
+        raise FocusLostError("Foreground switched away")
+
+    comp._check_target_hwnd = _raise_focus  # type: ignore[method-assign]
+
+    # When running on win32, targeted actions must fail closed without sending input.
+    if sys.platform == "win32":
+        r_click = comp.click_at(10, 10, target_hwnd=12345)
+        r_type = comp.type_text("hello", target_hwnd=12345)
+        r_keys = comp.press_keys("ctrl+a", target_hwnd=12345)
+        r_scroll = comp.scroll(-3, target_hwnd=12345)
+        r_drag = comp.drag_box(1, 1, 20, 20, target_hwnd=12345)
+        for r in (r_click, r_type, r_keys, r_scroll, r_drag):
+            assert r.ok is False and r.status == "focus_lost"
+
+    comp.enqueue_action(
+        "first",
+        lambda: ActionResult("type_text", False, "focus_lost", "lost", "reversible_ui"),
+    )
+    comp.enqueue_action(
+        "second",
+        lambda: (sentinels.append("second") or ActionResult("second", True, "ok", "bad", "reversible_ui")),
+    )
+    res = comp.drain_queue()
+    assert len(res) == 1 and res[0].status == "focus_lost"
+    assert sentinels == []
+    assert comp.dropped_queued_count == 1
+
+    # Raising FocusLostError directly inside a queued callable must also stop and drain.
+    comp.reset_abort()
+    comp.enqueue_action("boom", lambda: (_ for _ in ()).throw(FocusLostError("minimized")))
+    comp.enqueue_action(
+        "third",
+        lambda: (sentinels.append("third") or ActionResult("third", True, "ok", "bad", "reversible_ui")),
+    )
+    res2 = comp.drain_queue()
+    assert len(res2) == 1 and res2[0].status == "focus_lost"
+    assert sentinels == []
+    assert comp.dropped_queued_count == 1
