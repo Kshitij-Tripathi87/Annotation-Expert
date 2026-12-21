@@ -10,7 +10,7 @@ Provider-neutral, cloud-agnostic annotation harness designed to qualify on AWS a
 ## Internal tool harness (no MCP required)
 All tools execute directly inside `ToolDispatcher` (`server/tool_dispatcher.py`, `server/specialists.py`) with strict Pydantic schemas, org/project/RBAC enforcement, per-call timeouts, idempotency, and a hard `agent_callable=False` barrier on `approve_chunk`, `write_approved_chunk`, and `undo_verified_run`.
 
-Ported geometry & portable-worker capabilities from `CVAT-Harness` (`cb0244530333`) and cross-platform hardened:
+Geometry and portable-worker capabilities (cross-platform hardened):
 - Lossless RLE (`encode_mask_rle` / `decode_mask_rle`) and hole/disconnect-aware polygon extraction (`mask_to_polygon` returns `None` when holes or multiple regions exist so details are never silently dropped).
 - `CheckpointPin` digest + license verification before execution.
 - Manifest & frame SHA-256 verification, EXIF normalization checks, and pixel budgets.

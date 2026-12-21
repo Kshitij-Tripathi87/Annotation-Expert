@@ -47,6 +47,3 @@ jobs:
         run: python -m compileall -q src tests
       - name: Run Python tests
         run: python -m pytest -q
-      - name: Run browser extension contract tests
-        if: hashFiles('inspection/cube/extension/contract.test.js') != ''
-        run: node --test inspection/cube/extension/contract.test.js

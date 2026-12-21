@@ -1,6 +1,5 @@
 """Approved-job resolution and token-bound per-user selection invalidation.
 
-Adapted from sentinel-hud.patch into Project-Vision-Harness's desktop layer.
 Selecting a different job replaces the user's selection token so any stale run
 started under the previous token fails ``check()`` immediately.
 """
