@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from ..server.contracts import (
     ChunkApprovalRequest,
@@ -25,6 +25,14 @@ class HostedHudController(QObject):
     """Drives ``Hud`` and click-through ``Overlay`` strictly from hosted server state."""
 
     state_changed = Signal(str)
+    level_changed = Signal(float)
+    transcript_ready = Signal(str)
+    voice_ready = Signal(str)
+    voice_error = Signal(str)
+    voice_failed = Signal(str)
+    voice_output_error = Signal(str)
+    ptt_press_signal = Signal()
+    ptt_release_signal = Signal()
 
     def __init__(self, client: HostedApiClient, hud: Any, overlay: Any, voice: Any = None):
         super().__init__()
@@ -38,6 +46,16 @@ class HostedHudController(QObject):
         self.active_run: dict[str, Any] | None = None
         self.pending_chunk_index: int | None = None
         self._last_seq = 0
+        self._last_voice_language = None
+        self._last_voice_language_probability = None
+        self._speech_output_languages = set()
+
+        # Thread-safe Qt signal hops for audio/hotkey background threads.
+        self.level_changed.connect(lambda lvl: hud.set_recording(True, lvl) if hasattr(hud, "set_recording") else None)
+        self.transcript_ready.connect(self._on_transcript_ready)
+        self.voice_failed.connect(self._on_voice_error)
+        self.ptt_press_signal.connect(self.on_ptt_press)
+        self.ptt_release_signal.connect(self.on_ptt_release)
 
         # Wire every HUD signal to real hosted backend operations.
         hud.submitted.connect(lambda text: self.submit_command(text, input_source="typed"))
@@ -45,7 +63,21 @@ class HostedHudController(QObject):
         hud.chunk_answered.connect(self._on_chunk_decision)
         hud.stop_clicked.connect(self.stop_run)
         hud.undo_clicked.connect(self.undo_run)
-        hud.mic_clicked.connect(self._on_mic)
+        if hasattr(hud, "ptt_pressed"):
+            hud.ptt_pressed.connect(self.on_ptt_press)
+            hud.ptt_released.connect(self.on_ptt_release)
+        elif hasattr(hud, "mic_pressed"):
+            hud.mic_pressed.connect(self.on_ptt_press)
+            hud.mic_released.connect(self.on_ptt_release)
+        self.voice_ready.connect(self._on_voice_ready)
+        self.voice_error.connect(self._on_voice_error)
+        self.voice_output_error.connect(self._on_voice_output_error)
+        self._ptt_active = False
+        self._ptt_timer = QTimer(self)
+        self._ptt_timer.setSingleShot(True)
+        self._ptt_timer.timeout.connect(self._on_ptt_timeout)
+        if voice is not None and hasattr(voice, "on_level"):
+            voice.on_level = self.level_changed.emit
         if voice is None and hasattr(hud, "btn_mic"):
             hud.btn_mic.setEnabled(False)
             hud.btn_mic.setToolTip("Voice not configured on this workstation")
@@ -71,8 +103,21 @@ class HostedHudController(QObject):
                     source=ContextSource.USER_SELECTED,
                 )
             self.hud.context.setText(f"{identity['organization_id']} · {self.ctx.format_line()}")
+            voice_status = {"available": False}
+            if self.voice is not None:
+                try:
+                    voice_status = self.client.voice_status()
+                except Exception:
+                    voice_status = {"available": False}
+                self._speech_output_languages = set(voice_status.get("speech_output_languages", []))
+                if not getattr(self.voice, "has_local_model", False):
+                    self.hud.btn_mic.setEnabled(bool(voice_status.get("available")))
+                    if voice_status.get("available"):
+                        self.hud.btn_mic.setToolTip("Hosted multilingual speech is ready.")
+                    else:
+                        self.hud.btn_mic.setToolTip("Hosted speech is not configured. Set SARVAM_API_KEY on the API service.")
             self.hud.set_status("Ready. Select an object and describe the task.")
-            return {"identity": identity, "jobs": jobs, "projects": jobs_resp.get("projects", [])}
+            return {"identity": identity, "jobs": jobs, "projects": jobs_resp.get("projects", []), "voice": voice_status}
         except ApiClientError as exc:
             self.hud.set_status(f"Connection denied (HTTP {exc.status_code}): {exc}")
             raise
@@ -88,6 +133,8 @@ class HostedHudController(QObject):
             source=ContextSource.USER_SELECTED,
         )
         if changed:
+            if self.voice is not None and hasattr(self.voice, "cancel"):
+                self.voice.cancel()
             self.active_run_id = None
             self.active_run = None
             self.pending_chunk_index = None
@@ -121,6 +168,8 @@ class HostedHudController(QObject):
         text: str,
         *,
         input_source: str = "typed",
+        voice_language_code: str | None = None,
+        voice_language_probability: float | None = None,
         frame_start: int | None = None,
         frame_end: int | None = None,
         chunk_frames: int = 300,
@@ -138,6 +187,8 @@ class HostedHudController(QObject):
             frame_end=f_end,
             command_text=text,
             input_source=input_source,  # type: ignore[arg-type]
+            voice_language_code=voice_language_code,
+            voice_language_probability=voice_language_probability,
             selection=self.ctx.selection,
             chunk_frames=chunk_frames,
             idempotency_key=f"hud-{uuid.uuid4().hex}",
@@ -157,10 +208,44 @@ class HostedHudController(QObject):
     def confirm_transcript(self, corrected_text: str) -> dict[str, Any]:
         if not self.active_run_id:
             raise ValueError("No active run awaiting transcript confirmation")
-        self.client.confirm_transcript(self.active_run_id, corrected_text)
-        run = self.client.confirm_plan(self.active_run_id)
+        try:
+            confirmed = self.client.confirm_transcript(self.active_run_id, corrected_text)
+            if confirmed.get("status") != RunState.USER_CONFIRMATION.value:
+                self.hud.set_status("Transcript saved, but the plan still needs clarification.")
+                self._render_run_state(confirmed)
+                return confirmed
+            run = self.client.confirm_plan(self.active_run_id)
+        except ApiClientError as exc:
+            # Keep transcript review visible so the annotator can correct or narrow the request.
+            self.hud.set_status(f"Could not safely plan this voice request (HTTP {exc.status_code}): {exc}")
+            raise
         self.active_run = run
         self._render_run_state(run)
+        language = self._last_voice_language
+        summary = str((run.get("plan") or {}).get("summary") or "").strip()
+        if (
+            language
+            and summary
+            and (run.get("plan") or {}).get("provenance") == "real_remote"
+            and language in self._speech_output_languages
+            and self.voice is not None
+        ):
+            import threading
+
+            def speak_summary():
+                try:
+                    audio = self.client.synthesize_voice(summary[:600], language_code=language)
+                    self.voice.play_wav(audio)
+                except Exception as exc:
+                    self.voice_output_error.emit(str(exc))
+
+            threading.Thread(
+                target=speak_summary,
+                name="pvh-voice-response",
+                daemon=True,
+            ).start()
+        self._last_voice_language = None
+        self._last_voice_language_probability = None
         return run
 
     def sync_run(self) -> dict[str, Any]:
@@ -296,6 +381,10 @@ class HostedHudController(QObject):
         return run
 
     def stop_run(self) -> dict[str, Any]:
+        if self.voice is not None and hasattr(self.voice, "cancel"):
+            self.voice.cancel()
+        if hasattr(self.hud, "set_recording"):
+            self.hud.set_recording(False, 0.0)
         if not self.active_run_id:
             return {}
         run = self.client.cancel_run(self.active_run_id)
@@ -314,17 +403,135 @@ class HostedHudController(QObject):
         )
         return receipt
 
-    def _on_mic(self) -> None:
+    def _start_ptt(self) -> None:
+        self.on_ptt_press()
+
+    def _stop_ptt(self) -> None:
+        self.on_ptt_release()
+
+    def on_ptt_press(self) -> None:
         if self.voice is None:
             self.hud.set_status("Push-to-talk unavailable (voice not configured).")
             return
-        self.hud.set_status("Listening…")
-        try:
-            text = self.voice.listen()
-        except Exception as exc:
-            self.hud.set_status(f"Microphone error: {exc}")
+        if self._ptt_active:
             return
-        if text and text.strip():
-            self.submit_command(text.strip(), input_source="voice_confirmed")
-        else:
-            self.hud.set_status("No speech detected.")
+        try:
+            if hasattr(self.voice, "start"):
+                self.voice.start()
+            else:
+                self.voice.start_recording()
+            self._ptt_active = True
+            max_seconds = float(getattr(self.voice, "max_seconds", 12.0))
+            self._ptt_timer.start(max(100, int(max_seconds * 1000)))
+            if hasattr(self.hud, "set_recording"):
+                self.hud.set_recording(True, 0.0)
+            self.hud.set_status("Recording… release to review the transcript.")
+        except Exception as exc:
+            self._ptt_active = False
+            if hasattr(self.hud, "set_recording"):
+                self.hud.set_recording(False, 0.0)
+            self.hud.set_status(f"Microphone error: {exc}")
+
+    def _on_ptt_timeout(self) -> None:
+        if self._ptt_active:
+            self.on_ptt_release()
+            self.hud.set_status("12-second voice capture limit reached; reviewing the transcript…")
+
+    def on_ptt_release(self) -> None:
+        if self.voice is None or not self._ptt_active:
+            return
+        self._ptt_active = False
+        self._ptt_timer.stop()
+        if hasattr(self.hud, "set_recording"):
+            self.hud.set_recording(False, 0.0)
+        self.hud.set_status("Transcribing voice command…")
+        import threading
+
+        if hasattr(self.voice, "stop") and hasattr(self.voice, "transcribe_async"):
+            try:
+                audio = self.voice.stop()
+            except Exception as exc:
+                self._on_voice_error(str(exc))
+                return
+            self.voice.transcribe_async(
+                audio,
+                on_done=self.transcript_ready.emit,
+                on_error=lambda exc: self.voice_failed.emit(str(exc)),
+            )
+            return
+
+        def transcribe_hosted_or_legacy():
+            try:
+                if getattr(self.voice, "has_local_model", False):
+                    transcript = self.voice.stop_recording()
+                    self._last_voice_language = None
+                    self._last_voice_language_probability = None
+                else:
+                    audio = self.voice.stop_recording_audio()
+                    result = self.client.transcribe_voice(
+                        audio,
+                        mode="codemix",
+                        keyterms=[
+                            "CVAT", "annotation", "annotate", "bounding box", "polygon",
+                            "mask", "segmentation", "track ID", "frame", "keyframe",
+                            "occlusion", "interpolation", "label",
+                        ],
+                    )
+                    transcript = str(result.get("transcript") or "")
+                    self._last_voice_language = result.get("language_code")
+                    self._last_voice_language_probability = result.get("language_probability")
+                self.voice_ready.emit(transcript or "")
+            except Exception as exc:
+                self.voice_error.emit(str(exc))
+
+        threading.Thread(target=transcribe_hosted_or_legacy, name="pvh-voice-transcribe", daemon=True).start()
+
+    def _on_voice_ready(self, transcript: str) -> None:
+        if not transcript or not transcript.strip():
+            self.hud.set_status("No speech detected. Try again or type your command.")
+            return
+        try:
+            self.submit_command(
+                transcript.strip(),
+                input_source="voice_confirmed",
+                voice_language_code=self._last_voice_language,
+                voice_language_probability=self._last_voice_language_probability,
+            )
+        except (ApiClientError, ValueError) as exc:
+            self.hud.set_status(f"Voice command could not be attached to the active CVAT job: {exc}")
+            return
+        language = self._last_voice_language
+        probability = self._last_voice_language_probability
+        if language:
+            confidence = (" · language confidence " + str(round(probability * 100)) + "%") if isinstance(probability, (int, float)) else ""
+            self.hud.transcript_label.setText(
+                "Detected " + language + confidence + ". Review the transcript; correct technical terms before confirming."
+            )
+
+    def _on_transcript_ready(self, text: str) -> None:
+        if not text or not text.strip():
+            self.hud.set_status("No speech detected. Try again or type your command.")
+            return
+        cleaned = text.strip()
+        self.hud.show_transcript_review(cleaned)
+        if self.active_run_id is None and self.ctx.project_id and self.ctx.task_id and self.ctx.job_id:
+            try:
+                self.submit_command(cleaned, input_source="voice_confirmed")
+            except Exception:
+                pass
+
+    def _on_voice_error(self, message: str) -> None:
+        if hasattr(self.hud, "set_recording"):
+            self.hud.set_recording(False, 0.0)
+        self.hud.set_status(f"Voice error: {message}")
+
+    def _on_voice_output_error(self, message: str) -> None:
+        self.hud.set_status("Task plan is ready. Spoken response unavailable: " + message)
+
+    def apply_user_settings(self, user_settings: Any) -> None:
+        """Apply updated preferences from SettingsDialog live without restart."""
+        self.hud.corner = user_settings.window.corner
+        self.hud.setFixedWidth(int(user_settings.window.width))
+        self.hud.setWindowOpacity(float(user_settings.window.opacity))
+        self.hud.place()
+        self.hud.set_status("Settings saved.")

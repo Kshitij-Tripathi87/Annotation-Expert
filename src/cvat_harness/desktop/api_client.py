@@ -66,6 +66,54 @@ class HostedApiClient:
         with self._client() as c:
             return self._unwrap(c.get("/v1/jobs"))
 
+    def voice_status(self) -> dict[str, Any]:
+        with self._client() as c:
+            return self._unwrap(c.get("/v1/voice/status"))
+
+    def transcribe_voice(
+        self,
+        wav_audio: bytes,
+        *,
+        mode: str = "codemix",
+        keyterms: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Send bounded in-memory WAV audio to the hosted ASR provider over TLS."""
+        if not wav_audio or len(wav_audio) > 2_000_000:
+            raise ValueError("Voice payload must be between 1 byte and 2 MB")
+        params: dict[str, Any] = {"mode": mode}
+        if keyterms:
+            params["keyterms"] = keyterms[:50]
+        with self._client() as c:
+            response = c.post(
+                "/v1/voice/transcribe",
+                params=params,
+                content=wav_audio,
+                headers={"Content-Type": "audio/wav"},
+            )
+            return self._unwrap(response)
+
+    def synthesize_voice(self, text: str, *, language_code: str) -> bytes:
+        """Request one short spoken plan summary from the authenticated hosted API."""
+        clean = text.strip()
+        if not clean or len(clean) > 600:
+            raise ValueError("Spoken response must contain between 1 and 600 characters")
+        with self._client() as c:
+            response = c.post(
+                "/v1/voice/speak",
+                json={"text": clean, "language_code": language_code},
+            )
+            if response.status_code >= 400:
+                try:
+                    detail = response.json().get("detail", response.text)
+                except Exception:
+                    detail = response.text
+                raise ApiClientError(response.status_code, str(detail))
+            if response.headers.get("content-type", "").split(";", 1)[0] != "audio/wav":
+                raise ApiClientError(502, "Hosted speech service returned an unexpected audio format")
+            if not response.content.startswith(b"RIFF") or len(response.content) > 5_000_000:
+                raise ApiClientError(502, "Hosted speech service returned invalid audio")
+            return response.content
+
     def create_run(self, req: RunCreateRequest, *, auto_confirm: bool = True) -> dict[str, Any]:
         with self._client() as c:
             return self._unwrap(

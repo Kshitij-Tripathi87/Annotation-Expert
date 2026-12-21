@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import secrets
+
+import httpx
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -27,6 +29,27 @@ from cvat_harness.server.queue import InMemoryWorkQueue
 from cvat_harness.server.run_service import build_hosted_service
 from cvat_harness.server.secrets import EnvSecretProvider
 from cvat_harness.workers.inference_worker import InferenceWorker
+
+class _SyncTestClientTransport(httpx.BaseTransport):
+    """Adapt Starlette's synchronous TestClient to the desktop client's sync HTTPX API."""
+
+    def __init__(self, test_client: TestClient):
+        self.test_client = test_client
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        response = self.test_client.request(
+            request.method,
+            str(request.url),
+            headers=dict(request.headers),
+            content=request.read(),
+        )
+        return httpx.Response(
+            status_code=response.status_code,
+            headers=response.headers,
+            content=response.content,
+            request=request,
+        )
+
 
 
 def test_full_workflow_from_native_hud_controller(tmp_path: Path):
@@ -64,7 +87,7 @@ def test_full_workflow_from_native_hud_controller(tmp_path: Path):
     api_client = HostedApiClient(
         DesktopSettings(server_url="http://127.0.0.1:8080", supervised_only=True),
         tok,
-        transport=test_client._transport,
+        transport=_SyncTestClientTransport(test_client),
     )
     ctl = HostedHudController(api_client, hud, overlay)
 
@@ -82,10 +105,13 @@ def test_full_workflow_from_native_hud_controller(tmp_path: Path):
     # 3. Voice command pauses for transcript review before running.
     run = ctl.submit_command("track this pa", input_source="voice_confirmed", frame_start=0, frame_end=5, chunk_frames=3)
     assert run["status"] == "TRANSCRIPT_REVIEW"
+    assert run["plan"]["model_id"] == "awaiting-transcript-confirmation"
     assert not hud.transcript_box.isHidden()
 
     # 4. Human corrects & confirms transcript -> queued -> backend worker processes both chunks.
-    ctl.confirm_transcript("Track this part through frame 5.")
+    confirmed = ctl.confirm_transcript("Track this part through frame 5.")
+    assert confirmed["status"] == "QUEUED"
+    assert confirmed["plan"]["model_id"] == "deterministic-rules"
     assert worker.process_one() is True
     synced = ctl.sync_run()
     assert synced["status"] == "CHUNK_REVIEW"

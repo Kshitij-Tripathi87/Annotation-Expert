@@ -10,8 +10,8 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit,
+                               QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 COLORS = {"accept": QColor(46, 204, 113), "review": QColor(241, 196, 15),
           "reject": QColor(231, 76, 60), "pending": QColor(120, 170, 255)}
@@ -42,6 +42,12 @@ class Overlay(QWidget):
         self.progress: Optional[tuple[int, int, int]] = None      # frame, done, total
         self.active = False
         self.note = ""
+        self.aligned = True  # set False when alignment is unknown to avoid drawing wrong boxes
+
+    def set_aligned(self, aligned: bool) -> None:
+        """Hide overlay boxes whenever alignment is unknown or uncertain."""
+        self.aligned = bool(aligned)
+        self.update()
 
     # -- state
     def set_canvas(self, rect: QRect) -> None:
@@ -77,6 +83,8 @@ class Overlay(QWidget):
         return QRectF(ox + x1 * s, oy + y1 * s, (x2 - x1) * s, (y2 - y1) * s)
 
     def paintEvent(self, _):
+        if not self.aligned:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self.active or self.shapes:
@@ -186,11 +194,19 @@ def QPointF_(x, y):
 
 
 STYLE = """
-QLabel { color: #e6eef7; } QLabel#dim { color: #8aa0b4; } QLabel#title { font-size: 14px; font-weight: 600; }
-QLineEdit { background: #0f1317; color: #e6eef7; border: 1px solid #2a3642; border-radius: 8px; padding: 7px; }
-QPushButton { background: #1f2a35; color: #e6eef7; border: 1px solid #2f3e4d; border-radius: 8px; padding: 7px 10px; }
-QPushButton:hover { background: #2a3947; } QPushButton#go { background: #12806a; border-color: #19a487; }
-QPushButton#stop { background: #8c2f2f; border-color: #b84545; } QCheckBox { color: #8aa0b4; }
+QLabel { color: #aebdca; font-size: 12px; } QLabel#dim { color: #95a9b9; font-size: 11px; }
+QLabel#title { font-size: 12px; font-weight: 700; color: #ffffff; }
+QLabel#badge { background: rgba(74, 168, 255, 32); color: #7cc0ff; border: 1px solid rgba(74, 168, 255, 110); border-radius: 6px; padding: 1px 5px; font-size: 10px; font-weight: 600; }
+QLabel#preview { background: rgba(245, 166, 35, 42); color: #ffd080; border: 1px solid rgba(245, 166, 35, 140); border-radius: 6px; padding: 2px 6px; font-size: 10px; font-weight: 700; }
+QLineEdit { background: #0b1520; color: #e8eef3; border: 1px solid #2c4a5f; border-radius: 9px; padding: 6px 9px; font-size: 12px; }
+QPushButton { background: #1a2c3d; color: #e8eef3; border: 1px solid #2c4a5f; border-radius: 9px; padding: 5px 10px; font-size: 12px; }
+QPushButton:hover { background: #22394e; }
+QPushButton#go { background: #125c53; border-color: #2dd4bf; }
+QPushButton#stop { background: #5a2430; border-color: #8a3a49; }
+QPushButton#icon { padding: 4px 6px; font-size: 11px; }
+QProgressBar { background: #0b1520; border: 1px solid #2c4a5f; border-radius: 5px; height: 8px; text-align: center; }
+QProgressBar::chunk { background: #4aa8ff; border-radius: 4px; }
+QCheckBox { color: #aebdca; }
 """
 
 
@@ -199,41 +215,82 @@ class Hud(QWidget):
     mode_chosen = Signal(str, str, bool)           # text, mode, remember
     stop_clicked = Signal()
     mic_clicked = Signal()
+    mic_pressed = Signal()
+    mic_released = Signal()
+    ptt_pressed = Signal()
+    ptt_released = Signal()
     calibrate_clicked = Signal()
+    select_object_clicked = Signal()
+    settings_clicked = Signal()
     undo_clicked = Signal()
     transcript_confirmed = Signal(str)
     answered = Signal(bool)
     chunk_answered = Signal(str)                     # approve | reject | stop
 
-    def __init__(self, corner: str = "top-right", width: int = 360, supervised_only: bool = False):
+    def __init__(self, corner: str = "top-right", width: int = 380, supervised_only: bool = False):
         super().__init__()
         self.setObjectName("hud")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)    # paint the stylesheet background
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(STYLE)
         self.setFixedWidth(width)
         self.corner = corner
         self.supervised_only = supervised_only
+        self.compact = False
+        self._drag_offset: Optional[QPoint] = None
         self._pending_text = ""
-        v = QVBoxLayout(self); v.setContentsMargins(14, 12, 14, 12); v.setSpacing(8)
-        head = QHBoxLayout()
-        self.dot = QLabel("●"); self.dot.setStyleSheet("color:#2ecc71")
+
+        v = QVBoxLayout(self); v.setContentsMargins(14, 12, 14, 12); v.setSpacing(7)
+        head = QHBoxLayout(); head.setSpacing(5)
+        self.dot = QLabel("●"); self.dot.setStyleSheet("color:#44e0eb")
         t = QLabel("Annotation agent"); t.setObjectName("title")
-        head.addWidget(self.dot); head.addWidget(t); head.addStretch()
-        self.btn_cal = QPushButton("Calibrate"); self.btn_cal.clicked.connect(self.calibrate_clicked)
-        self.btn_close = QPushButton("✕"); self.btn_close.setFixedWidth(32); self.btn_close.clicked.connect(self.hide)
-        head.addWidget(self.btn_cal); head.addWidget(self.btn_close)
+        self.supervised_badge = QLabel("Supervised"); self.supervised_badge.setObjectName("badge")
+        self.supervised_badge.setVisible(supervised_only)
+        head.addWidget(self.dot); head.addWidget(t); head.addWidget(self.supervised_badge); head.addStretch()
+        self.btn_cal = QPushButton("Calibrate"); self.btn_cal.setObjectName("icon"); self.btn_cal.clicked.connect(self.calibrate_clicked)
+        self.btn_settings = QPushButton("⚙"); self.btn_settings.setObjectName("icon"); self.btn_settings.setFixedWidth(24)
+        self.btn_settings.setToolTip("Settings"); self.btn_settings.clicked.connect(self.settings_clicked)
+        self.btn_compact = QPushButton("–"); self.btn_compact.setObjectName("icon"); self.btn_compact.setFixedWidth(24)
+        self.btn_compact.setToolTip("Collapse / expand"); self.btn_compact.clicked.connect(self.toggle_compact)
+        self.btn_close = QPushButton("✕"); self.btn_close.setObjectName("icon"); self.btn_close.setFixedWidth(24); self.btn_close.clicked.connect(self.hide)
+        head.addWidget(self.btn_cal); head.addWidget(self.btn_settings); head.addWidget(self.btn_compact); head.addWidget(self.btn_close)
         v.addLayout(head)
-        self.context = QLabel("screen: unknown"); self.context.setObjectName("dim")
-        self.status = QLabel("Say or type what to annotate."); self.status.setWordWrap(True)
-        v.addWidget(self.context); v.addWidget(self.status)
-        row = QHBoxLayout()
-        self.input = QLineEdit(); self.input.setPlaceholderText("e.g. annotate the crates in frames 10 to 40")
+
+        self.preview_banner = QLabel("SIMULATED PREVIEW — NOT A LIVE CVAT RUN")
+        self.preview_banner.setObjectName("preview"); self.preview_banner.hide()
+        v.addWidget(self.preview_banner)
+
+        # Collapsible body (collapsed to compact header + status when idle if toggled)
+        self.body = QWidget(); bv = QVBoxLayout(self.body); bv.setContentsMargins(0, 0, 0, 0); bv.setSpacing(6)
+        self.context = QLabel("screen: unknown"); self.context.setObjectName("dim"); self.context.setWordWrap(True)
+        self.status = QLabel("Ready. Select an object and describe the task."); self.status.setWordWrap(True)
+        bv.addWidget(self.context); bv.addWidget(self.status)
+
+        row = QHBoxLayout(); row.setSpacing(5)
+        self.input = QLineEdit(); self.input.setPlaceholderText("Track this part through the remaining frames.")
         self.input.returnPressed.connect(self._send)
-        self.btn_mic = QPushButton("🎤"); self.btn_mic.setFixedWidth(40); self.btn_mic.clicked.connect(self.mic_clicked)
+        self.btn_mic = QPushButton("Hold"); self.btn_mic.setFixedWidth(52)
+        self.btn_mic.setToolTip("Hold to speak (local or hosted speech transcription)")
+        self.btn_mic.clicked.connect(self.mic_clicked)
+        self.btn_mic.pressed.connect(self.ptt_pressed)
+        self.btn_mic.released.connect(self.ptt_released)
+        self.btn_mic.pressed.connect(self.mic_pressed)
+        self.btn_mic.released.connect(self.mic_released)
         row.addWidget(self.input); row.addWidget(self.btn_mic)
-        v.addLayout(row)
+        bv.addLayout(row)
+
+        # Live audio level meter (shown while PTT is held)
+        self.level_bar = QProgressBar(); self.level_bar.setRange(0, 100); self.level_bar.setValue(0)
+        self.level_bar.setTextVisible(False); self.level_bar.hide()
+        bv.addWidget(self.level_bar)
+
+        actions_row = QHBoxLayout(); actions_row.setSpacing(5)
+        self.btn_select = QPushButton("Select object")
+        self.btn_select.clicked.connect(self.select_object_clicked)
+        actions_row.addWidget(self.btn_select); actions_row.addStretch()
+        bv.addLayout(actions_row)
+
         # mode choice
         self.mode_box = QWidget(); m = QVBoxLayout(self.mode_box); m.setContentsMargins(0, 0, 0, 0)
         m.addWidget(QLabel("How should I do this?"))
@@ -247,17 +304,25 @@ class Hud(QWidget):
             self.btn_auto.setToolTip("Disabled in supervised enterprise trial milestone")
             self.btn_auto.hide()
         m.addWidget(self.btn_watch); m.addWidget(self.btn_auto); m.addWidget(self.remember)
-        v.addWidget(self.mode_box); self.mode_box.hide()
+        bv.addWidget(self.mode_box); self.mode_box.hide()
+
         # transcript review box (voice commands must be confirmed before execution)
-        self.transcript_box = QWidget(); tr = QVBoxLayout(self.transcript_box); tr.setContentsMargins(0, 0, 0, 0)
-        self.transcript_label = QLabel("Review transcript before running:"); self.transcript_label.setObjectName("dim")
+        self.transcript_box = QWidget(); tr = QVBoxLayout(self.transcript_box); tr.setContentsMargins(0, 0, 0, 0); tr.setSpacing(5)
+        self.transcript_label = QLabel("Review English transcript before running:"); self.transcript_label.setObjectName("dim")
         self.transcript_edit = QLineEdit()
         self.btn_confirm_transcript = QPushButton("Confirm transcript"); self.btn_confirm_transcript.setObjectName("go")
         self.btn_confirm_transcript.clicked.connect(self._confirm_transcript)
         tr.addWidget(self.transcript_label); tr.addWidget(self.transcript_edit); tr.addWidget(self.btn_confirm_transcript)
-        v.addWidget(self.transcript_box); self.transcript_box.hide()
+        bv.addWidget(self.transcript_box); self.transcript_box.hide()
+
+        # progress bar + metrics line
+        self.progress_bar = QProgressBar(); self.progress_bar.setRange(0, 100); self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False); self.progress_bar.hide()
+        self.metrics_label = QLabel(""); self.metrics_label.setObjectName("dim"); self.metrics_label.hide()
+        bv.addWidget(self.progress_bar); bv.addWidget(self.metrics_label)
+
         # approval
-        self.ask_box = QWidget(); a = QVBoxLayout(self.ask_box); a.setContentsMargins(0, 0, 0, 0)
+        self.ask_box = QWidget(); a = QVBoxLayout(self.ask_box); a.setContentsMargins(0, 0, 0, 0); a.setSpacing(5)
         self.ask_label = QLabel(""); self.ask_label.setWordWrap(True)
         r2 = QHBoxLayout()
         self.btn_yes = QPushButton("Approve"); self.btn_yes.setObjectName("go")
@@ -268,21 +333,22 @@ class Hud(QWidget):
         self.btn_chunk_stop.clicked.connect(self._stop_chunk)
         r2.addWidget(self.btn_yes); r2.addWidget(self.btn_no); r2.addWidget(self.btn_chunk_stop)
         a.addWidget(self.ask_label); a.addLayout(r2)
-        v.addWidget(self.ask_box); self.ask_box.hide()
+        bv.addWidget(self.ask_box); self.ask_box.hide()
         self._ask_kind = "tool"
-        self.plan = QLabel(""); self.plan.setObjectName("dim"); self.plan.setWordWrap(True); v.addWidget(self.plan)
+        self.plan = QLabel(""); self.plan.setObjectName("dim"); self.plan.setWordWrap(True); bv.addWidget(self.plan)
         self.btn_stop = QPushButton("■  Stop now"); self.btn_stop.setObjectName("stop")
-        self.btn_stop.clicked.connect(self.stop_clicked); v.addWidget(self.btn_stop); self.btn_stop.hide()
+        self.btn_stop.clicked.connect(self.stop_clicked); bv.addWidget(self.btn_stop); self.btn_stop.hide()
         self.btn_undo = QPushButton("Undo verified run")
-        self.btn_undo.clicked.connect(self.undo_clicked); v.addWidget(self.btn_undo); self.btn_undo.hide()
+        self.btn_undo.clicked.connect(self.undo_clicked); bv.addWidget(self.btn_undo); self.btn_undo.hide()
+        v.addWidget(self.body)
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # Compact dark-teal translucent top-right capsule matching the visual reference.
-        p.setBrush(QColor(15, 29, 34, 232))
-        p.setPen(QPen(QColor(68, 224, 235, 165), 1.5))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 18, 18)
+        # Compact dark-navy capsule matching the approved reference HUD.
+        p.setBrush(QColor(16, 28, 41, 244))
+        p.setPen(QPen(QColor(44, 90, 115, 220), 1.5))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 16, 16)
 
     # -- placement
     def place(self, screen_rect: Optional[QRect] = None) -> None:
@@ -324,6 +390,57 @@ class Hud(QWidget):
             return
         self.transcript_box.hide(); self.place()
         self.transcript_confirmed.emit(text)
+
+    def toggle_compact(self) -> None:
+        self.set_compact(not self.compact)
+
+    def set_compact(self, compact: bool) -> None:
+        self.compact = bool(compact)
+        self.body.setVisible(not self.compact)
+        self.btn_compact.setText("+" if self.compact else "–")
+        self.place()
+
+    def set_recording(self, active: bool, level: float = 0.0) -> None:
+        self.btn_mic.setText("Rec…" if active else "Hold")
+        self.dot.setStyleSheet("color:#ff5f56" if active else "color:#44e0eb")
+        self.level_bar.setVisible(active)
+        self.level_bar.setValue(int(max(0.0, min(1.0, level)) * 100))
+        self.place()
+
+    def set_progress(self, done: int, total: int, *, proposals: int = 0, review: int = 0, unresolved: int = 0) -> None:
+        pct = int(100 * done / max(1, total))
+        self.progress_bar.setValue(max(0, min(100, pct)))
+        self.progress_bar.show()
+        self.metrics_label.setText(
+            f"{done:,} / {total:,}  ·  Proposals: {proposals}  ·  Review: {review}  ·  Unresolved: {unresolved}"
+        )
+        self.metrics_label.show()
+        self.place()
+
+    def set_preview_mode(self, enabled: bool) -> None:
+        self.preview_banner.setVisible(enabled)
+        self.place()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 42:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_offset is not None:
+            self._drag_offset = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def show_undo_button(self, visible: bool):
         self.btn_undo.setVisible(visible); self.place()

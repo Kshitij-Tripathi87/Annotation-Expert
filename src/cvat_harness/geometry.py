@@ -33,8 +33,13 @@ def box_from_mask(mask: np.ndarray) -> tuple[int, int, int, int]:
 
 
 def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
-    inter = np.logical_and(a, b).sum()
-    union = np.logical_or(a, b).sum()
+    """Intersection-over-union for two full-frame pixel masks."""
+    left = np.asarray(a).astype(bool)
+    right = np.asarray(b).astype(bool)
+    if left.ndim != 2 or right.ndim != 2 or left.shape != right.shape:
+        raise ValueError("mask IoU requires 2D masks with identical dimensions")
+    inter = int(np.logical_and(left, right).sum())
+    union = int(np.logical_or(left, right).sum())
     return float(inter / union) if union else 0.0
 
 
@@ -91,3 +96,281 @@ def outline_mask(image: np.ndarray, mask: np.ndarray, color=(255, 255, 0)) -> np
     out = image.copy()
     out[edge] = color
     return out
+
+
+def encode_mask_points(mask: np.ndarray) -> list[int]:
+    """Encode a full-frame boolean mask in the CVAT SDK LabeledShapeRequest mask format.
+
+    The output is row-major alternating run lengths followed by the inclusive
+    [left, top, right, bottom] extent. This matches cvat_sdk.masks.encode_mask.
+    """
+    bitmap = np.asarray(mask)
+    if bitmap.ndim != 2:
+        raise ValueError("mask must be a 2D array")
+    bitmap = bitmap.astype(bool)
+    box = box_from_mask(bitmap)
+    x1, y1, x2, y2 = box
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("cannot encode an empty mask")
+    flat = bitmap[y1:y2, x1:x2].ravel()
+    transitions = np.diff(
+        flat,
+        prepend=np.asarray([not bool(flat[0])]),
+        append=np.asarray([not bool(flat[-1])]),
+    )
+    run_indices = np.flatnonzero(transitions)
+    if bool(flat[0]):
+        run_lengths = np.diff(run_indices, prepend=0)
+    else:
+        run_lengths = np.diff(run_indices)
+    return [int(value) for value in run_lengths] + [x1, y1, x2 - 1, y2 - 1]
+
+
+def mask_to_polygons(
+    mask: np.ndarray,
+    *,
+    epsilon_ratio: float = 0.002,
+    min_area: float = 3.0,
+) -> list[list[float]]:
+    """Convert a mask to simple CVAT polygon point lists (requires optional opencv-python-headless)."""
+    bitmap = np.asarray(mask).astype(bool)
+    if bitmap.ndim != 2 or not bitmap.any():
+        raise ValueError("polygon conversion requires a non-empty 2D mask")
+    if epsilon_ratio < 0 or min_area < 0:
+        raise ValueError("epsilon_ratio and min_area must be non-negative")
+    try:
+        import cv2
+    except ImportError:
+        raise RuntimeError(
+            "Polygon conversion requires the optional opencv-python-headless geometry dependency"
+        ) from None
+
+    contours, hierarchy = cv2.findContours(
+        bitmap.astype(np.uint8),
+        cv2.RETR_CCOMP,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    if hierarchy is None:
+        return []
+    tree = hierarchy[0]
+    if any(int(item[3]) >= 0 for item in tree):
+        raise ValueError("mask contains holes; preserve it as a CVAT mask instead of flattening to polygons")
+
+    polygons: list[list[float]] = []
+    for contour in contours:
+        area = float(cv2.contourArea(contour))
+        if area < min_area:
+            continue
+        perimeter = float(cv2.arcLength(contour, True))
+        approx = cv2.approxPolyDP(contour, epsilon_ratio * perimeter, True)
+        points = np.asarray(approx).reshape(-1, 2)
+        if len(points) < 3:
+            continue
+        polygons.append([float(coord) for point in points for coord in point])
+    if not polygons:
+        raise ValueError("mask did not produce a valid polygon with at least three vertices")
+    return polygons
+
+
+def polygon_to_mask(polygons: list[list[float]], image_shape: tuple[int, int]) -> np.ndarray:
+    """Rasterize simple CVAT polygon rings into a boolean mask for round-trip QA."""
+    height, width = (int(image_shape[0]), int(image_shape[1]))
+    if height <= 0 or width <= 0:
+        raise ValueError("image_shape must contain positive height and width")
+    if not polygons:
+        return np.zeros((height, width), dtype=bool)
+    try:
+        import cv2
+    except ImportError:
+        raise RuntimeError(
+            "Polygon rasterization requires the optional opencv-python-headless geometry dependency"
+        ) from None
+
+    rings = []
+    for points in polygons:
+        values = np.asarray(points, dtype=np.float64)
+        if values.ndim != 1 or len(values) < 6 or len(values) % 2:
+            raise ValueError("each polygon must contain at least three XY vertices")
+        vertices = values.reshape(-1, 2)
+        if (
+            np.any(vertices[:, 0] < 0) or np.any(vertices[:, 0] >= width)
+            or np.any(vertices[:, 1] < 0) or np.any(vertices[:, 1] >= height)
+        ):
+            raise ValueError("polygon contains points outside the image")
+        rings.append(np.rint(vertices).astype(np.int32))
+    canvas = np.zeros((height, width), dtype=np.uint8)
+    cv2.fillPoly(canvas, rings, color=1)
+    return canvas.astype(bool)
+
+
+def decode_mask_points(points: list[int | float], image_shape: tuple[int, int]) -> np.ndarray:
+    """Decode the official CVAT mask points format into a full-frame boolean bitmap."""
+    height, width = (int(image_shape[0]), int(image_shape[1]))
+    if height <= 0 or width <= 0 or len(points) < 5:
+        raise ValueError("invalid mask points or image dimensions")
+
+    values: list[int] = []
+    for value in points:
+        numeric = float(value)
+        if not numeric.is_integer():
+            raise ValueError(f"mask RLE values must be integers: {value!r}")
+        values.append(int(numeric))
+    *run_lengths, x1, y1, x2, y2 = values
+    x2 += 1
+    y2 += 1
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+        raise ValueError("encoded mask bbox is outside the source frame")
+    crop_size = (x2 - x1) * (y2 - y1)
+    if any(length < 0 for length in run_lengths) or sum(run_lengths) != crop_size:
+        raise ValueError("mask RLE run lengths do not cover the encoded bbox")
+    alternating = (np.arange(len(run_lengths)) & 1) != 0
+    crop = np.repeat(alternating, run_lengths)
+    if crop.size != crop_size:
+        raise ValueError("mask RLE did not decode to the bbox dimensions")
+    full = np.zeros((height, width), dtype=bool)
+    full[y1:y2, x1:x2] = crop.reshape((y2 - y1, x2 - x1))
+    return full
+
+
+def encode_mask_rle(mask: np.ndarray, *, max_runs: int = 200_000) -> dict:
+    """Lossless row-major background-first RLE encoding for a boolean 2D mask."""
+    m = np.asarray(mask, dtype=bool)
+    if m.ndim != 2:
+        raise ValueError("Mask must be a 2D array")
+    h, w = m.shape
+    flat = m.reshape(-1)
+    if flat.size == 0:
+        raise ValueError("Empty image shape")
+    transitions = np.flatnonzero(flat[1:] != flat[:-1]) + 1
+    if len(transitions) >= max_runs:
+        raise ValueError("Mask exceeds RLE run budget")
+    counts = np.diff(np.r_[0, transitions, flat.size]).tolist()
+    if flat[0]:
+        counts.insert(0, 0)
+    return {"size": [int(h), int(w)], "counts": counts, "encoding": "row-major-background-first-v1"}
+
+
+def decode_mask_rle(rle: dict) -> np.ndarray:
+    """Decode a row-major background-first RLE dict back into a boolean 2D mask."""
+    if rle.get("encoding") != "row-major-background-first-v1":
+        raise ValueError(f"Unsupported RLE encoding: {rle.get('encoding')!r}")
+    h, w = rle["size"]
+    counts = rle["counts"]
+    if h <= 0 or w <= 0 or any(int(c) < 0 for c in counts) or sum(counts) != h * w:
+        raise ValueError("Invalid RLE dimensions or run counts")
+    flat = np.zeros(h * w, dtype=bool)
+    pos = 0
+    val = False
+    for c in counts:
+        n = int(c)
+        if val and n > 0:
+            flat[pos : pos + n] = True
+        pos += n
+        val = not val
+    return flat.reshape((h, w))
+
+
+def _moore_boundary(component: np.ndarray) -> list[list[int]]:
+    """Trace an ordered outer boundary of a single 2D boolean component (pure NumPy)."""
+    ys, xs = np.where(component)
+    if xs.size == 0:
+        return []
+    # Find lexicographically smallest pixel (top-most, then left-most).
+    start_idx = int(np.lexsort((xs, ys))[0])
+    sy, sx = int(ys[start_idx]), int(xs[start_idx])
+    h, w = component.shape
+    # Clockwise 8-neighborhood offsets starting from West (entry from empty left pixel).
+    dirs = [(0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1)]
+    pts: list[list[int]] = [[sx, sy]]
+    cy, cx = sy, sx
+    backtrack_idx = 0
+    max_steps = int(component.sum()) * 4 + 16
+    for _ in range(max_steps):
+        found = False
+        for offset in range(1, 9):
+            d_idx = (backtrack_idx + offset) % 8
+            dy, dx = dirs[d_idx]
+            ny, nx = cy + dy, cx + dx
+            if 0 <= ny < h and 0 <= nx < w and component[ny, nx]:
+                if (ny, nx) == (sy, sx) and len(pts) >= 3:
+                    return pts
+                pts.append([nx, ny])
+                cy, cx = ny, nx
+                backtrack_idx = (d_idx + 4) % 8
+                found = True
+                break
+        if not found:
+            break
+    return pts
+
+
+def _rdp_simplify(points: list[list[int]], epsilon: float) -> list[list[int]]:
+    """Ramer-Douglas-Peucker polyline simplification keeping >=3 vertices."""
+    if len(points) <= 4 or epsilon <= 0:
+        return points
+    pts = np.asarray(points, dtype=np.float64)
+    start, end = pts[0], pts[-1]
+    vec = end - start
+    norm = float(np.hypot(vec[0], vec[1]))
+    if norm < 1e-9:
+        dists = np.hypot(pts[:, 0] - start[0], pts[:, 1] - start[1])
+    else:
+        dists = np.abs(vec[0] * (start[1] - pts[:, 1]) - (start[0] - pts[:, 0]) * vec[1]) / norm
+    idx = int(np.argmax(dists))
+    if dists[idx] > epsilon:
+        left = _rdp_simplify(points[: idx + 1], epsilon)
+        right = _rdp_simplify(points[idx:], epsilon)
+        return left[:-1] + right
+    return [points[0], points[-1]]
+
+
+def mask_to_polygon(mask: np.ndarray, *, min_iou: float = 0.98) -> tuple[list[list[int]] | None, float | None]:
+    """Extract a fidelity-checked polygon only when mask is single & hole-free.
+
+    Masks with multiple disconnected regions or interior holes ALWAYS return (None, None)
+    so details are never silently dropped — callers fall back to lossless RLE.
+    """
+    from PIL import Image, ImageDraw
+
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        return None, None
+    _, n_components = ndi.label(m)
+    if n_components != 1:
+        return None, None
+    filled = ndi.binary_fill_holes(m)
+    if not np.array_equal(filled, m):
+        return None, None  # Interior holes present — retain lossless RLE instead.
+
+    contour = _moore_boundary(m)
+    if len(contour) < 3:
+        return None, None
+    simplified = _rdp_simplify(contour, epsilon=0.6)
+    if len(simplified) < 3 or len(simplified) > 4096:
+        simplified = contour[:4096]
+
+    h, w = m.shape
+    canvas = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(canvas)
+    draw.polygon([(int(x), int(y)) for x, y in simplified], fill=1, outline=1)
+    raster = np.asarray(canvas, dtype=bool)
+    iou = mask_iou(m, raster)
+    if iou < min_iou:
+        return None, round(iou, 6)
+    return simplified, round(iou, 6)
+
+
+def mask_geometry(mask: np.ndarray) -> dict:
+    """Derive tight bbox, lossless RLE, and optional hole-free polygon from one mask."""
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        raise ValueError("Cannot derive geometry from an empty mask")
+    box = list(box_from_mask(m))
+    rle = encode_mask_rle(m)
+    polygon, poly_iou = mask_to_polygon(m)
+    return {
+        "bbox_xyxy": box,
+        "mask": rle,
+        "polygon": polygon,
+        "polygon_raster_iou": poly_iou,
+    }

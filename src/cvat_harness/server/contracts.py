@@ -82,6 +82,12 @@ class Role(str, enum.Enum):
     ADMIN = "admin"
 
 
+class ExecutionMode(str, enum.Enum):
+    MODE_A_NO_VLM = "mode_a_no_vlm"
+    MODE_B_LLM_ASSISTED = "mode_b_llm_assisted"
+    MODE_C_MULTIMODAL = "mode_c_multimodal"
+
+
 class ContextSource(str, enum.Enum):
     API_CONFIRMED = "api_confirmed"
     USER_SELECTED = "user_selected"
@@ -96,6 +102,7 @@ class ModelRole(str, enum.Enum):
     VERIFIER_VLM = "verifier_vlm"
     EMBEDDER = "embedder"
     SPEECH_ASR = "speech_asr"
+    SPEECH_TTS = "speech_tts"
 
 
 class ToolCategory(str, enum.Enum):
@@ -127,6 +134,11 @@ CLOSED_TOOL_REGISTRY: dict[str, ToolSpec] = {
         ToolSpec(name="run_segmenter", category=ToolCategory.COMPUTE, description="Propose masks for a frame/chunk."),
         ToolSpec(name="verify_proposal", category=ToolCategory.COMPUTE, description="Verify candidate quality and class."),
         ToolSpec(name="track_sequence", category=ToolCategory.COMPUTE, description="Associate detections across frames/chunks."),
+        ToolSpec(name="inspect_concept_track.v1", category=ToolCategory.COMPUTE, description="Segment and track an approved concept without VLM."),
+        ToolSpec(name="track_selected_object.v1", category=ToolCategory.COMPUTE, description="Track a user-selected object across frames."),
+        ToolSpec(name="mask_to_bbox", category=ToolCategory.COMPUTE, description="Compute tight xyxy box from a binary mask."),
+        ToolSpec(name="mask_to_polygon", category=ToolCategory.COMPUTE, description="Extract fidelity-checked polygon if mask is single and hole-free."),
+        ToolSpec(name="encode_mask", category=ToolCategory.COMPUTE, description="Encode a binary mask as lossless row-major RLE."),
         ToolSpec(name="get_project_guidelines", category=ToolCategory.READ, description="Load approved project guidelines."),
         ToolSpec(name="preview_chunk", category=ToolCategory.READ, description="Return chunk summary and geometry for review."),
         ToolSpec(name="approve_chunk", category=ToolCategory.APPROVE, description="Explicitly approve a chunk for write.", requires_approval=True),
@@ -203,13 +215,14 @@ class InterpretedPlan(StrictModel):
     job_id: int = Field(gt=0)
     frame_start: int = Field(ge=0)
     frame_end: int = Field(ge=0)
+    scope_kind: Literal["current_context", "frame_range", "entire_job", "unspecified"] = "unspecified"
     classes: list[str] = Field(default_factory=list)
     summary: str = Field(min_length=1, max_length=500)
     steps: list[PlanStep] = Field(min_length=1, max_length=12)
     write_mode: Literal["draft_after_approval"] = "draft_after_approval"
     model_id: str = "deterministic-fallback"
     model_version: str = "v1"
-    provenance: Literal["real_remote", "provisional_fallback", "deterministic_rules"] = "deterministic_rules"
+    provenance: Literal["real_remote", "provisional_fallback", "deterministic_rules", "local_model"] = "deterministic_rules"
 
     @model_validator(mode="after")
     def _range_ok(self) -> InterpretedPlan:
@@ -226,9 +239,12 @@ class RunCreateRequest(StrictModel):
     frame_end: int = Field(ge=0)
     command_text: str = Field(min_length=1, max_length=500)
     input_source: Literal["typed", "voice_confirmed"] = "typed"
+    voice_language_code: Optional[str] = Field(default=None, min_length=2, max_length=16, pattern=r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
+    voice_language_probability: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     selection: Optional[SelectionBox] = None
     classes: list[str] = Field(default_factory=list)
     chunk_frames: int = Field(default=300, ge=1, le=1000)
+    execution_mode: ExecutionMode = ExecutionMode.MODE_B_LLM_ASSISTED
     idempotency_key: str = Field(min_length=8, max_length=128)
     context_source: ContextSource = ContextSource.USER_SELECTED
 
@@ -236,6 +252,10 @@ class RunCreateRequest(StrictModel):
     def _validate_range(self) -> RunCreateRequest:
         if self.frame_end < self.frame_start:
             raise ValueError("frame_end must be >= frame_start")
+        if self.input_source == "typed" and (
+            self.voice_language_code is not None or self.voice_language_probability is not None
+        ):
+            raise ValueError("Voice metadata is only valid for voice-originated requests")
         return self
 
 
@@ -265,7 +285,7 @@ class ProposalItem(StrictModel):
     source: str = "model"
     model_id: str = "unknown"
     model_version: str = "unknown"
-    provenance: Literal["real_remote", "provisional_fallback", "deterministic_rules"] = "deterministic_rules"
+    provenance: Literal["real_remote", "provisional_fallback", "deterministic_rules", "local_model"] = "deterministic_rules"
     reasons: list[str] = Field(default_factory=list)
 
 

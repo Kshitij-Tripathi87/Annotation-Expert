@@ -31,7 +31,7 @@ class FakeTask:
         deleted = set(patch.get("deleted_annotation_ids", []))
         self.shapes = [s for s in self.shapes if s["id"] not in deleted]
         for item in create_params or []:
-            shape = dict(item)
+            shape = item.to_dict() if callable(getattr(item, "to_dict", None)) else dict(item)
             shape["id"] = max((s["id"] for s in self.shapes), default=0) + 1
             self.shapes.append(shape)
 
